@@ -710,6 +710,108 @@ def 검색결과_목록개수_확인(driver):
         print(f"   [❌ 공용 유틸 에러] 목록 개수 확인 중 예외 발생: {e}")
         return 0
 
+# [2026-11-22 신규 — 당근 일괄연장 22건 연쇄 실패(7/29건만 처리)의 근본 수정] 한 매물에서 안내창이 닫히지 않고 남으면 그 창이 다음 매물의 검색창을 막고, 검색이 안 바뀐 화면에서
+# 이전 매물 줄의 [끌어올리기]를 또 눌러 새 창이 쌓이면서 뒤의 모든 매물이 같은 방식으로 실패했다(실화면 DOM 조회: 열린 창 21개, 스크린샷: 목록 첫 줄이 계속 이전 매물).
+# 그래서 "매물 하나가 끝날 때·다음 매물을 시작할 때 화면을 깨끗이 만든다"를 이 한 함수로 보장한다(carrot_worker.py::업데이트_프로세스_총괄에서 호출).
+# ⚠️ 누르는 버튼은 닫기 계열(아래 글자)뿐이다 — [광고로 바로 노출하기](쿨타임 강제무시, 자동 클릭 절대 금지)·[가격만 변경하기]·[끌어올리기]·[인증 요청하기]·[삭제]는 어떤 경우에도 누르지 않는다.
+_당근_팝업_닫기_허용_글자 = ('다음에 할게요', '나중에 할게요', '닫기', '취소')
+
+_당근_열린_팝업_닫기_시도_JS = """
+function visible(e) { var r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }
+var dialogs = Array.prototype.filter.call(document.querySelectorAll('[role="dialog"]'), visible);
+if (!dialogs.length) return JSON.stringify({n: 0});
+var top = dialogs[dialogs.length - 1];   // DOM에서 가장 나중에 붙은 창이 가장 위에 있다
+var allowed = arguments[0];
+var buttons = Array.prototype.filter.call(top.querySelectorAll('button'), visible);
+var pick = buttons.filter(function (b) { return b.getAttribute('aria-label') === '닫기'; })[0]
+        || buttons.filter(function (b) { return allowed.indexOf((b.textContent || '').trim()) !== -1; })[0];
+var h2 = top.querySelector('h2');
+var title = h2 ? h2.textContent.trim().slice(0, 40) : '';
+if (!pick) return JSON.stringify({n: dialogs.length, clicked: false, title: title, buttons: buttons.map(function (b) { return (b.getAttribute('aria-label') || b.textContent || '').trim().slice(0, 12); })});
+pick.click();
+return JSON.stringify({n: dialogs.length, clicked: true, title: title, label: (pick.getAttribute('aria-label') || pick.textContent || '').trim()});
+"""
+
+
+def 당근_열린_팝업_개수(driver):
+    """지금 화면에 보이는 팝업(role=dialog) 개수. 조회 실패면 -1."""
+    try:
+        return int(driver.execute_script(
+            "return Array.prototype.filter.call(document.querySelectorAll('[role=\"dialog\"]'), function (e) {"
+            " var r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }).length;"))
+    except Exception:
+        return -1
+
+
+def 당근_열린_팝업_모두_닫기(driver, 최대시도=30):
+    """화면에 열린 팝업을 가장 위의 것부터 닫기 계열 버튼으로 하나씩 닫아 모두 없앤다.
+    JS로만 조회·클릭해 암묵적 대기(implicitly_wait)에 걸리지 않는다 — 팝업이 없으면 즉시 돌아온다.
+    @return bool 모두 닫았으면 True, 닫을 수 있는 버튼이 없거나 안 닫히는 창이 남았으면 False(호출부가 대시보드를 새로 연다)"""
+    for _ in range(최대시도):
+        try:
+            결과 = json.loads(driver.execute_script(_당근_열린_팝업_닫기_시도_JS, list(_당근_팝업_닫기_허용_글자)))
+        except Exception as 오류:
+            print(f"   [⚠️ 팝업 정리 중 화면 조회 실패] {오류}")
+            return False
+        if 결과.get('n', 0) == 0:
+            return True
+        if not 결과.get('clicked'):
+            print(f"   [⚠️ 팝업 정리 — 닫을 버튼이 없는 창] 제목='{결과.get('title', '')}' 버튼={결과.get('buttons')}")
+            return False
+        print(f"   [🧹 팝업 정리] '{결과.get('title', '')}' 창을 [{결과.get('label')}]으로 닫음 (열려 있던 창 {결과['n']}개)")
+        # 닫혔는지 신호로 확인한다(고정 대기 아님) — 개수가 줄 때까지 최대 1.5초
+        기존개수 = 결과['n']
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            현재 = 당근_열린_팝업_개수(driver)
+            if 0 <= 현재 < 기존개수:
+                break
+            time.sleep(0.1)
+        else:
+            try: driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+            except Exception: pass
+            time.sleep(0.3)
+            if 0 <= 당근_열린_팝업_개수(driver) >= 기존개수:
+                print(f"   [⚠️ 팝업 정리 — 닫기를 눌러도 창이 안 닫힘] '{결과.get('title', '')}'")
+                return False
+    return 당근_열린_팝업_개수(driver) == 0
+
+
+def 당근_안내창_출현_대기(driver, 제목_포함_글자들, 최대초=2.5):
+    """제목(h2)에 주어진 글자 중 하나가 든 팝업이 나타날 때까지 기다린다 — 나타나는 즉시 True, 끝내 안 나타나면 False(그냥 진행). 고정 대기가 아니라 화면 신호를 기다린다."""
+    deadline = time.time() + 최대초
+    while time.time() < deadline:
+        try:
+            if driver.execute_script(
+                "var needles = arguments[0];"
+                "return Array.prototype.some.call(document.querySelectorAll('[role=\"dialog\"] h2'), function (h) {"
+                " var t = h.textContent || ''; var r = h.getBoundingClientRect();"
+                " return r.width > 0 && r.height > 0 && needles.some(function (n) { return t.indexOf(n) !== -1; }); });",
+                list(제목_포함_글자들)):
+                return True
+        except Exception:
+            return False
+        time.sleep(0.1)
+    return False
+
+
+def 당근_검색결과_첫행_매물번호_확인(driver, 매물번호):
+    """검색 후 목록 첫 줄이 정말 이 매물번호의 줄인지 확인한다 — 줄 수만 보면 검색이 안 바뀐 채 이전 매물 한 줄이 남아 있어도 통과해 엉뚱한 매물의 [끌어올리기]를 누르게 된다.
+    @return (상태, 첫줄에서 읽은 7~8자리 번호들, 첫줄 글자 앞부분)  상태: 'OK'(일치) / '없음'(줄이 하나도 없음) / '불일치'(첫 줄이 다른 매물) / '조회실패'"""
+    try:
+        행글자 = driver.execute_script(
+            "var r = document.querySelector('div.flex.w-full.cursor-pointer.items-center.border-b'); return r ? (r.innerText || r.textContent || '') : null;")
+    except Exception as 오류:
+        return '조회실패', [], str(오류)[:60]
+    if 행글자 is None:
+        return '없음', [], ''
+    정리 = ' '.join(str(행글자).split())
+    읽은번호 = re.findall(r'(?<!\d)\d{7,8}(?!\d)', 정리)
+    if re.search(r'(?<!\d)' + re.escape(str(매물번호)) + r'(?!\d)', 정리):
+        return 'OK', 읽은번호, 정리[:60]
+    return '불일치', 읽은번호, 정리[:60]
+
+
 def 리액트_입력창_값_강제주입(driver, element, text):
     """
     [소장님 피드백 반영 - 하이브리드 열쇠 매칭 버전]
@@ -1593,6 +1695,10 @@ def 당근_끌어올리기_마스터_통합엔진(driver, row_element, ad_code, 
 
             # 🧹 4단계 연쇄 팝업 잔해 최종 청소 세션
             print(f"   [🔎 디버그 - {ad_code}] 4단계: 화면에 남은 모든 팝업창 및 배경 레이어 증발 대기...")
+            # [2026-11-22 추가 — 일괄연장 연쇄 실패 근본 수정] "끌어올리기 완료! 집주인 인증하면…" 안내창은 서버가 끌올을 마친 뒤에 비동기로 뜬다. 위에서 고정 0.5초+1.5초만 기다리고 한 번 확인하는 방식은
+            # 안내창이 그보다 늦게 뜨면 놓치고, 놓친 창이 다음 매물의 검색창을 막았다(7번째 매물 직후 실제 발생 — 스크린샷·DOM 조회로 확인, 늦게 뜬 이유 자체는 직접 재현 못 함).
+            # 그래서 안내창이 나타나는 신호를 최대 2.5초 기다린다(나타나면 즉시 다음으로 — 안 뜨는 매물은 이 시간만큼만 더 걸린다). 닫기는 아래 정리와 마지막 전체 정리가 맡는다.
+            당근_안내창_출현_대기(driver, ('집주인', '끌어올리기 완료'), 최대초=2.5)
             time.sleep(0.3)
             try:
                 # [2026-09-06 수정] 위와 동일한 이유로 @data-open도 인정한다.
@@ -1622,7 +1728,9 @@ def 당근_끌어올리기_마스터_통합엔진(driver, row_element, ad_code, 
                 time.sleep(0.3)
                 
             driver.implicitly_wait(10)
-            
+            # [2026-11-22] 위 개별 정리가 한 창만 보고 끝나므로, 남은 창이 하나라도 있으면 전부 닫는다(닫기 계열 버튼만 누른다 — 당근_열린_팝업_모두_닫기 설명 참고).
+            당근_열린_팝업_모두_닫기(driver)
+
             # 🚀 [치료 핵심] 정통 끌올 트랙에서도 원래 매물이 '숨김' 상태였다면 숨김해제 성공 명찰을 달아 내보냅니다!
             if current_status == "숨김":
                 return "RESCUE_BUMP_SUCCESS"
