@@ -27,3 +27,6 @@ main_settings.json
 # auto.py를 돌릴 때마다 git status가 더러워졌다. 파일 자체는 남겨두고 추적만 해제한다
 # (git rm --cached) — 지우면 auto.py가 다시 만들긴 하지만 직전 입력값이 사라진다.
 test_memo.txt
+
+# 저장소 최상위 logs/ — 수동 실행·배포 확인 때 남는 실행 기록(2026-10-01~, 저장소 최상위만 제외 — 하위 폴더의 logs는 건드리지 않는다)
+/logs/
