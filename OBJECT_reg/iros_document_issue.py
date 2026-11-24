@@ -1064,7 +1064,16 @@ def _is_building_row_needing_unit_expansion(tr):
         return False
     if cell.find_elements(By.CSS_SELECTOR, 'input[type="radio"]'):
         return False
-    return bool(cell.find_elements(By.CSS_SELECTOR, 'input[type="button"]'))
+    if not cell.find_elements(By.CSS_SELECTOR, 'input[type="button"]'):
+        return False
+    # [2026-11-24 수정 — 하얀빌 202호(내삼미동 209)·죽담안로 4-28 제101호 실패로 확인, 위 11-20 판별이 너무 넓었다] [전유] 버튼이 있어도 부동산표시에 이미 "제2층 제202호"처럼 호실이 들어 있으면
+    # 그 줄 자체가 호실 단위 등기다 — 결제대상 확인 화면에 같은 고유번호·같은 호실 표시로 나온 것을 실화면으로 확인했다. 이런 줄은 펼칠 호실이 없어(눌러도 호실 줄이 안 나온다) 기존처럼 처리해야 한다
+    # (결과 1건이면 사이트가 자동 선택하므로 클릭하지 않는다 — 호출부 참고). 건물 줄(예: 오산로 379 [궐동 9-27])은 부동산표시에 호실이 없다.
+    # ⚠️ [미확인] 호실이 표시된 줄이 여러 건이면서 [전유]만 있는 경우는 직접 보지 못했다. 부동산표시를 못 읽으면 예전처럼 건물 줄로 본다.
+    addr_cell = _find_row_addr_cell(tr)
+    if addr_cell is not None and re.search(r'제\S*층\s*제\S+?호', addr_cell.text or ''):
+        return False
+    return True
 
 
 def _unit_name_from_row_address(addr_text):
