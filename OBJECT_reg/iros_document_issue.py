@@ -22,7 +22,7 @@
 # 소유주를 확인하는 과정"은 이 함수 하나뿐이고, 다른 곳에서 필요해지면 이 함수를 그대로 재사용하면
 # 된다(사용자 요청, 2026-09-07 — 검증 로직을 두 곳에 따로 두면 한쪽만 고치는 사고로 이어지기 쉽다).
 #
-# 결제(700원 열람)는 크롬확장의 실사용 기본값과 동일하게 사람 확인 없이 자동으로 진행한다(사용자
+# 결제(열람수수료)는 크롬확장의 실사용 기본값과 동일하게 사람 확인 없이 자동으로 진행한다(사용자
 # 확정, 2026-09-07) — 다만 auto_confirm=False로 부르면(예: 담당자가 "몰래작동"을 끄고 직접 지켜보는
 # 테스트페이지 옵션) 결제 버튼을 직접 누르지 않고 **화면이 실제로 보이는 상태에서 사람이 누르길
 # 기다렸다가** 그 이후(열람·다운로드)는 자동으로 이어간다 — content_iros.js의 "신청확인 자동 진행"
@@ -957,46 +957,72 @@ def _next_button(driver):
     return _find_visible_or_none(driver, By.ID, f'{BASE}_btn_next')  # [2026-10-24] 화면이 다시 그려져도 죽지 않게 — _find_visible_or_none 설명 참고
 
 
-def _ensure_joint_collateral_list_checked(driver):
-    """[2026-11-19 추가 — 사용자 제안] 등기부 발급 시 "공동담보(전세)목록" 추가사항을 항상 체크한다.
+# [2026-11-25] 등기소 "용도 및 추가사항 선택" 화면의 추가사항 체크박스 3종(2026-11-25 실화면 확인 — 같은 화면, id는
+# ..._chk_rgs_mttr_cls_input_0/1/2, 라벨 글자는 아래 키와 같음). 값은 라벨을 찾는 정규식이다 — id가 아니라 라벨 글자로 찾는다(id 순서가
+# 사이트 개편으로 바뀔 수 있어서). 키 이름은 화면 글자 그대로 쓴다(프로중개인 payload의 extra_lists 값과 같음).
+# ⚠️ chrome_extension/iros_autofill/content_iros.js의 REGISTER_EXTRA_LIST_PATTERNS와 같은 목록 — 하나를 고치면 반드시 다른 하나도 맞출 것.
+REGISTER_EXTRA_LIST_PATTERNS = {
+    '공동담보/전세목록': r'공동담보|전세목록',
+    '매매목록': r'매매목록',
+    '영구보존문서목록': r'영구보존',
+}
+# 직원이 아무것도 고르지 않은(payload에 extra_lists가 없는 자동 발급 등) 경우의 기본값 — 2026-11-19부터 항상 체크해 온 공동담보만 유지한다.
+DEFAULT_REGISTER_EXTRA_LISTS = ['공동담보/전세목록']
 
-    [왜] 이 옵션을 한 번도 체크하지 않아, 공동담보 근저당이 있는 등기부도 PDF에 【공동담보목록】 표가
+
+def _ensure_register_extra_lists_checked(driver, wanted_lists):
+    """[2026-11-25 변경 — 사용자 요청] 직원이 고른 추가사항 목록(공동담보/전세목록·매매목록·영구보존문서목록)을 모두 체크한다.
+
+    [원래: _ensure_joint_collateral_list_checked — 2026-11-19, 공동담보(전세)목록만 항상 체크]
+    [왜 공동담보를 항상 체크했나] 이 옵션을 한 번도 체크하지 않아, 공동담보 근저당이 있는 등기부도 PDF에 【공동담보목록】 표가
     빠져 있었다(NAS 등기부 31건 중 30건 — 전세 안전성 판정이 근저당을 과대 집계할 수 있었음). 공동담보가
     없는 등기부에서는 체크해도 목록이 안 나올 뿐이라, 있을 때만 체크하는 조건 판단 대신 "항상 체크"로 했다.
-    [추정 — 직접 확인 필요] 옛 deunggi.py(305~316행)가 이 옵션을 등기기록유형과 같은 화면에서 다루려던 흔적이
-    있어 같은 화면에 있다고 보고 찾는다. 체크박스 id는 확인하지 못해 id가 아니라 라벨 글자로 찾는다.
-    못 찾아도 발급은 멈추지 않는다(로그만 남기고 그대로 진행).
-    ⚠️ 이 로직은 chrome_extension/iros_autofill/content_iros.js의 ensureJointCollateralListChecked()와 같은 동작을
+    [왜 선택식으로 바꿨나] 매매목록·영구보존문서목록도 필요할 때가 있어 직원이 발급 때 고르게 했다. 체크하지 않은 목록은 건드리지 않는다
+    (이미 체크돼 있어도 끄지 않음 — 등기소가 기본으로 체크해 둔 것을 임의로 끄지 않기 위함).
+    [확인된 사실] 3개 체크박스는 등기기록유형 선택과 같은 화면에 있다(2026-11-25 실화면). 공동담보만 체크했을 때 열람수수료는 1,100원이었다.
+    [추정 — 직접 확인 필요] 매매목록·영구보존문서목록이 PDF에 실제로 붙는지는 결제·열람까지 가지 않아 확인하지 못했다.
+    못 찾거나 못 눌러도 여기서는 멈추지 않고 결과만 돌려준다 — 직원이 명시적으로 고른 경우에 중단할지는 호출부가 정한다.
+    ⚠️ 이 로직은 chrome_extension/iros_autofill/content_iros.js의 ensureRegisterExtraListsChecked()와 같은 동작을
     한다 — 하나를 고치면 반드시 다른 하나도 맞출 것.
+
+    @param wanted_lists  체크할 목록 이름 리스트(REGISTER_EXTRA_LIST_PATTERNS의 키)
+    @return {목록이름: 'checked'|'already'|'notfound'|'failed'|'error'}
     """
+    results = {}
     try:
-        found = None
+        boxes = []  # (체크박스, 라벨 요소, 라벨 글자)
         for box in driver.find_elements(By.CSS_SELECTOR, 'input[type="checkbox"]'):
             box_id = box.get_attribute('id') or ''
             labels = driver.find_elements(By.CSS_SELECTOR, f'label[for="{box_id}"]') if box_id else []
             text = (labels[0].text if labels else '') or (box.find_element(By.XPATH, '..').text or '')
-            if re.search(r'공동담보|전세목록', text):
-                found = (box, labels[0] if labels else None)
-                break
-        if found is None:
-            print('[진행] 공동담보(전세)목록 체크박스를 찾지 못했습니다 — 그대로 진행합니다', flush=True)
-            return 'notfound'
-        box, label = found
-        if box.is_selected():
-            print('[진행] 공동담보(전세)목록은 이미 체크돼 있습니다', flush=True)
-            return 'already'
-        # WebSquare 체크박스는 input을 직접 누르면 안 먹히는 경우가 있어 라벨(없으면 input)을 누른다
-        _click_with_fallback(driver, label or box)
-        _wait_until_ready(driver, box.is_selected, 2.0, label='공동담보(전세)목록 체크')
-        if box.is_selected():
-            print('[진행] 공동담보(전세)목록 체크 완료', flush=True)
-            return 'checked'
-        print('[진행] 공동담보(전세)목록을 체크하지 못했습니다 — 그대로 진행합니다', flush=True)
-        return 'failed'
+            boxes.append((box, labels[0] if labels else None, text))
+        for name in wanted_lists:
+            pattern = REGISTER_EXTRA_LIST_PATTERNS.get(name)
+            found = next(((b, l) for (b, l, t) in boxes if pattern and re.search(pattern, t)), None)
+            if found is None:
+                print(f'[진행] 추가사항 "{name}" 체크박스를 찾지 못했습니다', flush=True)
+                results[name] = 'notfound'
+                continue
+            box, label = found
+            if box.is_selected():
+                print(f'[진행] 추가사항 "{name}"은 이미 체크돼 있습니다', flush=True)
+                results[name] = 'already'
+                continue
+            # WebSquare 체크박스는 input을 직접 누르면 안 먹히는 경우가 있어 라벨(없으면 input)을 누른다
+            _click_with_fallback(driver, label or box)
+            _wait_until_ready(driver, box.is_selected, 2.0, label=f'추가사항 {name} 체크')
+            if box.is_selected():
+                print(f'[진행] 추가사항 "{name}" 체크 완료', flush=True)
+                results[name] = 'checked'
+            else:
+                print(f'[진행] 추가사항 "{name}"을 체크하지 못했습니다', flush=True)
+                results[name] = 'failed'
     except Exception as e:
-        # 이 옵션은 부가 기능이라 어떤 오류가 나도 발급 자체를 막지 않는다
-        print(f'[진행] 공동담보(전세)목록 체크 중 오류({type(e).__name__}) — 그대로 진행합니다', flush=True)
-        return 'error'
+        # 이 옵션은 부가 기능이라 어떤 오류가 나도 여기서 예외를 밖으로 내지 않는다(남은 목록은 'error'로 표시)
+        print(f'[진행] 추가사항 체크 중 오류({type(e).__name__})', flush=True)
+        for name in wanted_lists:
+            results.setdefault(name, 'error')
+    return results
 
 
 def _visible_result_rows(driver):
@@ -2119,7 +2145,16 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
         print(f'[진행] 등기기록유형 "{wanted}" 선택 완료', flush=True)
     except Exception:
         pass  # 기본값 그대로 진행 — 조회에는 영향 없다
-    _ensure_joint_collateral_list_checked(driver)  # 같은 화면의 추가사항 — 함수 설명 참고
+    # [2026-11-25] 직원이 발급 때 고른 추가사항(payload.extra_lists)을 체크한다. 자동 발급처럼 값이 없으면 예전과 같이 공동담보만 체크한다.
+    # 직원이 명시적으로 고른 목록을 체크하지 못했는데 그대로 결제하면 돈만 내고 원하는 목록이 없는 등기부를 받게 되므로, 이 경우만 결제 전에 중단한다
+    # (기본값의 공동담보는 예전처럼 못 체크해도 진행 — 부가 기능이라는 기존 판단 유지).
+    explicit_extra_lists = payload.get('extra_lists')
+    extra_list_results = _ensure_register_extra_lists_checked(
+        driver, explicit_extra_lists if isinstance(explicit_extra_lists, list) else DEFAULT_REGISTER_EXTRA_LISTS)
+    if isinstance(explicit_extra_lists, list):
+        unchecked = [n for n, r in extra_list_results.items() if r not in ('checked', 'already')]
+        if unchecked:
+            return _fail('선택한 추가사항을 체크하지 못해 결제 전에 중단했습니다: ' + ', '.join(unchecked), owner_masked)
     # [2026-10-24 일부러 고정 대기로 유지] 위 select 선택이 사이트에 반영되기 전에 [다음]을 누르면 **다른 종류의 등기부(현재유효사항 ↔ 말소사항포함
     # 등)를 결제**하게 된다 — 돈이 나가는 문서 종류를 정하는 값이라, 반영 여부를 확실히 알 수 있는 신호를 실제 화면에서 확인하기 전에는
     # 고정 대기를 신호 대기로 바꾸지 않는다(신호 후보: 컴포넌트 값 확인 — 검증되면 바꿀 것).
@@ -3541,7 +3576,7 @@ def issue_real_estate_register(payload, credentials, options=None):
             # 조회 전용 진입점이었던 옛 find_register_address()가 하던 일을 이 옵션 하나로 대체했다
             # (2026-09-19, 위 파일 상단 주석 참고). 창 닫기 여부는 이 함수의 다른 옵션을 그대로 따른다.
         'stop_before_view': bool = False,  # [2026-09-08 추가 — 사용자 요청, 실결제 검증용 안전장치]
-            # 결제(700원)는 실제로 진행하되, [열람] 버튼은 누르지 않고 멈춘다 — 등기소는 열람 전까지는
+            # 결제(열람수수료)는 실제로 진행하되, [열람] 버튼은 누르지 않고 멈춘다 — 등기소는 열람 전까지는
             # 결제취소가 가능하므로, 결제 자체가 정상적으로 되는지만 안전하게 확인하고 싶을 때 쓴다.
         'kept_driver': WebDriver = None,  # [2026-10-20 추가 — "등기소 창 이어 쓰기"] 직전 발급에서 숨겨 보관해 둔 크롬. 주면 새로
             # 띄우지 않고 그 창을 다시 꺼내 같은 흐름을 그대로 탄다 — 로그인이 살아 있으면 캡차 단계만 자연히 건너뛰고, 만료됐으면
@@ -3975,7 +4010,7 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
             if not add_result.get('ok'):
                 return _fail_all(f'{i + 1}번째 매물 결제대상 추가 실패 — {add_result.get("message", "")} (돈이 걸리기 전이라 안전합니다)')
 
-        # [전체선택 → 결제] 결제(700원x건수)는 아직 청구되지 않는다(로그인 팝업/결제 준비 화면으로
+        # [전체선택 → 결제] 결제(열람수수료x건수)는 아직 청구되지 않는다(로그인 팝업/결제 준비 화면으로
         # 이어질 뿐인 버튼 — issue_real_estate_register()와 동일).
         print('[진행] === 결제대상 전체선택 → 결제 진입 ===', flush=True)
         try:
