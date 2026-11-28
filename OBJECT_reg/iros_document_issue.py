@@ -86,8 +86,9 @@ from selenium.webdriver.common.action_chains import ActionChains
 from selenium.common.exceptions import (
     NoSuchElementException, UnexpectedAlertPresentException, WebDriverException,
     NoSuchWindowException, InvalidSessionIdException, StaleElementReferenceException,
-    TimeoutException,
+    TimeoutException, ElementNotInteractableException, ElementClickInterceptedException,
 )
+import traceback  # [2026-11-28] "자동화 중 오류"에 예외가 난 함수·줄을 붙이는 _exception_location() 용
 
 # [2026-09-12 추가 — 사용자 요청 "셀레니움 경로도 크롬확장처럼 사용자가 창을 닫은 경우를 구분해달라"]
 # chrome_extension/background.js가 EAIS_TAB_ID_KEY용 chrome.tabs.onRemoved에서 쓰는 것과 동일한
@@ -664,11 +665,104 @@ def _diag_snapshot(driver):
         parts.append(f'title=(확인불가:{e})')
     try:
         _dismiss_alert_if_present(driver)  # 본문을 읽기 전에 혹시 남아있는 alert부터 치운다
-        body = driver.execute_script("return document.body ? document.body.innerText : '';") or ''
-        parts.append('본문앞부분=' + body.strip()[:400].replace('\n', ' '))
+        # [2026-11-28 변경 — 사용자 요청 "무의미한 진단결과 말고 정확히 진단"] 예전엔 페이지 전체 글자의 앞 400자를 남겼는데, 등기소는 그 앞부분이 항상
+        # 상단 메뉴("주 메뉴 바로가기 … 열람·발급 …")라서 어떤 화면에서 실패해도 같은 글자만 남았다(#2395: 정작 [다음]을 가린 확인창 문구는 없었다).
+        # 라벨(본문앞부분=)은 error_logs.php 화면이 이 형식을 정규식으로 쪼개 보여주므로 그대로 둔다 — 안에 담는 내용만 바꿨다.
+        parts.append('본문앞부분=' + _describe_screen_for_failure(driver))
     except Exception as e:
         parts.append(f'본문=(확인불가:{e})')
     return ' / '.join(parts)
+
+
+# [2026-11-28 신규 — 사용자 요청 "무의미한 진단결과 말고 정확히 진단"] 실패 순간 "사람이 화면을 봤다면 알아챘을 것"을 글자로 옮긴다:
+# ① 떠 있는 안내창(문구+버튼 이름) ② 화면을 가리는 막(#_modal)이 켜져 있는지 ③ 목록 선택칸이 몇 개 중 몇 개 체크됐는지 ④ 화면 구역 제목(=어느 단계인지)
+# ⑤ 안내창이 없을 때만 본문 영역의 글자. 상단 메뉴·페이지 전체 글자는 일부러 뺀다(위 _diag_snapshot 주석). 모두 "보이는 것"만 읽는다.
+# ⚠️ 목록 선택칸은 화면 구조를 직접 못 보고(캡처 미확인) 라벨 글자("전체선택"/"선택")로만 센다 — 구역별로 나누지 않는 이유다. 해석은 읽는 사람이 한다.
+_DESCRIBE_SCREEN_JS = r"""
+var base = arguments[0];
+function vis(e) {
+  if (!e) return false;
+  var r = e.getBoundingClientRect(), s = getComputedStyle(e);
+  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+}
+function norm(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+var out = {popups: [], mask: false, checks: null, main: null, hasBase: false};
+// 떠 있는 안내창: 가장 바깥 w2window만 (안쪽 body/content/wframe은 같은 글자가 반복돼 노이즈)
+Array.prototype.slice.call(document.querySelectorAll('div.w2window')).forEach(function (w) {
+  if (!vis(w)) return;
+  var p = w.parentElement;
+  if (p && p.closest && p.closest('div.w2window')) return;
+  var btns = [];
+  w.querySelectorAll('a, button, input[type="button"]').forEach(function (b) {
+    if (!vis(b)) return;
+    var t = norm(b.innerText || b.value);
+    if (t && t.length <= 12 && btns.indexOf(t) === -1) btns.push(t);
+  });
+  var text = norm(w.innerText);
+  // 문구 끝에 붙은 버튼 글자("…하시겠습니까? 아니오예")를 모두 떼어낸다 — 버튼이 여러 개라 한 번만 훑으면 앞 버튼이 남는다
+  var trimmed = true;
+  while (trimmed) {
+    trimmed = false;
+    btns.forEach(function (b) { if (text.length > b.length && text.slice(-b.length) === b) { text = norm(text.slice(0, -b.length)); trimmed = true; } });
+  }
+  out.popups.push({text: text.slice(0, 220), buttons: btns});
+});
+var mask = document.getElementById('_modal');
+out.mask = !!(mask && getComputedStyle(mask).display !== 'none');
+var root = base ? document.getElementById(base) : null;
+out.hasBase = !!root;
+if (root) {
+  var whole = 0, wholeOn = 0, item = 0, itemOn = 0;
+  root.querySelectorAll('input[type="checkbox"]').forEach(function (c) {
+    if (!vis(c) && !(c.parentElement && vis(c.parentElement))) return;
+    var lab = norm((document.querySelector('label[for="' + c.id + '"]') || {}).textContent || (c.parentElement ? c.parentElement.textContent : ''));
+    if (lab.indexOf('전체선택') !== -1) { whole++; if (c.checked) wholeOn++; }
+    else if (lab === '선택') { item++; if (c.checked) itemOn++; }
+  });
+  if (whole + item > 0) out.checks = {whole: whole, wholeOn: wholeOn, item: item, itemOn: itemOn};
+  if (!out.popups.length) out.main = norm(root.innerText).slice(0, 300);
+}
+return JSON.stringify(out);
+"""
+
+
+def _describe_screen_for_failure(driver):
+    """실패 메시지에 붙일 "지금 화면에 무엇이 있나"를 한 줄 글자로 만든다(_DESCRIBE_SCREEN_JS 설명 참고).
+    등기소 본문 영역(BASE)이 없는 화면(보안프로그램 설치 안내 등)이면 예전처럼 페이지 글자 앞부분으로 대신한다."""
+    raw = driver.execute_script(_DESCRIBE_SCREEN_JS, BASE)
+    info = json.loads(raw)
+    pieces = []
+    for pop in info.get('popups') or []:
+        pieces.append(f'[떠 있는 안내창] "{pop.get("text", "")}" 버튼={"/".join(pop.get("buttons") or []) or "(없음)"}')
+    if info.get('mask'):
+        pieces.append('[화면 가림막 켜짐 — 뒤쪽 버튼은 눌러도 안 먹힘]')
+    try:
+        titles = _visible_section_titles(driver)
+    except Exception:
+        titles = []
+    if titles:
+        pieces.append(f'[화면 구역 제목] {titles}')
+    checks = info.get('checks')
+    if checks:
+        pieces.append(f'[선택칸] 전체선택 {checks["wholeOn"]}/{checks["whole"]}개 체크, 항목선택 {checks["itemOn"]}/{checks["item"]}개 체크')
+    if info.get('main'):
+        pieces.append(f'[본문영역] {info["main"]}')
+    if not info.get('hasBase'):
+        body = driver.execute_script("return document.body ? document.body.innerText : '';") or ''
+        pieces.append('[페이지 글자 앞부분] ' + body.strip()[:400].replace('\n', ' '))
+    return ' '.join(pieces) if pieces else '(보이는 안내창·구역 제목·본문 없음)'
+
+
+def _exception_location(exc, max_frames=3):
+    """예외가 난 곳을 "함수:줄 ← 함수:줄"로 돌려준다(우리 코드 줄만, 셀레니움 내부 줄은 뺀다). [2026-11-28 신규] 예전엔 "자동화 중 오류(...)"에
+    예외 종류·셀레니움 메시지만 있어서 #2394처럼 어느 단계에서 났는지 로그만으로 알 수 없었다. 못 구하면 빈 글자."""
+    try:
+        # 파일 이름만 비교한다 — exe(PyInstaller)로 묶여 돌 때는 기록된 경로와 __file__ 경로가 달라 전체 경로 비교는 항상 빗나간다
+        here = os.path.basename(__file__)
+        frames = [f for f in traceback.extract_tb(exc.__traceback__) if os.path.basename(f.filename) == here]
+        return ' ← '.join(f'{f.name}:{f.lineno}' for f in reversed(frames[-max_frames:]))
+    except Exception:
+        return ''
 
 
 # [2026-11-20 신규 — 사용자 요청 "일괄연장 중 등기부 발급 실패의 정확한 원인 진단"] [다음]을 눌렀는데 화면 제목이 안 바뀌는(정체) 순간의 증거를 남긴다.
@@ -693,10 +787,16 @@ if (btn) {
              hit: desc(top), hitIsBtn: !!top && (top === btn || btn.contains(top)), viewport: [innerWidth, innerHeight]};
 } else { out.btn = null; }
 var pops = [];
+var seenPopupTexts = {};
 document.querySelectorAll('[role="dialog"], [id*="popup"], [id*="Popup"], [class*="popup"], [class*="layer"], [class*="alert"], [class*="modal"], [class*="w2window"], [class*="message"]').forEach(function (e) {
   if (!vis(e)) return;
+  // [2026-11-28] html/body는 "[class*=modal]"(HTML.w2modalopenedbody)로 걸려 상단 메뉴 글자 전체를 안내창 문구처럼 남겼고(2026-11-26 #2395 로그),
+  // 같은 안내창이 바깥→안쪽 5겹으로 똑같은 글자를 반복했다 — 둘 다 거른다(안내창 문구 자체는 _describe_screen_for_failure가 더 정확히 남긴다).
+  if (e === document.documentElement || e === document.body) return;
   var t = (e.innerText || '').replace(/\s+/g, ' ').trim();
-  if (t) pops.push(desc(e) + ' : ' + t.slice(0, 220));
+  if (!t || seenPopupTexts[t]) return;
+  seenPopupTexts[t] = true;
+  pops.push(desc(e) + ' : ' + t.slice(0, 220));
 });
 out.popups = pops.slice(0, 6);
 var checks = [];
@@ -716,6 +816,7 @@ def _capture_stall_diagnostics(driver, titles, stall_number, stall_label=None):
     try:
         raw = driver.execute_script(_STALL_DIAG_JS, f'{BASE}_btn_next')
         print(f'[진단-정체 {label}] 화면제목={titles} / 상태={raw}', flush=True)
+        print(f'[진단-정체 {label}] 화면 설명: {_describe_screen_for_failure(driver)}', flush=True)
     except Exception as e:
         print(f'[진단-정체 {label}] 화면 상태를 읽지 못함({type(e).__name__}): {str(e).strip().splitlines()[0][:160] if str(e).strip() else ""}', flush=True)
     try:
@@ -2173,6 +2274,7 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
     printed_titles = None
     was_loading = False
     stall_count_in_loop = 0   # [2026-11-20] [다음] 뒤 제목이 안 바뀐 횟수 — 아래 진단 기록용
+    click_timeline = []       # [2026-11-28] [다음] 클릭마다 "어느 화면에서 눌렀고 넘어갔나" — 실패 메시지에 요약해 붙이려고(진행로그를 안 열어도 정체 양상을 알 수 있게)
     while time.time() < titles_deadline:
         _guard_not_stuck_on_security_page(driver)
         titles = _visible_section_titles(driver)
@@ -2208,6 +2310,8 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
         click_seconds = time.time() - click_started_at
         wait_started_at = time.time()
         changed_after = _wait_for_section_titles_to_change(driver, titles)  # [2026-10-20] 예전 고정 1.5초 대기 — 함수 설명 참고
+        click_timeline.append(f'{len(click_timeline) + 1}번째 {titles} → ' + ('안 넘어감' if changed_after is None else f'{changed_after:.1f}초 만에 넘어감')
+                              + f'(클릭 {click_seconds:.1f}초)')
         if changed_after is None:
             # [2026-11-20] 제목이 안 바뀌었다 = 이번 [다음]이 안 먹혔을 수 있다 — 첫 두 번만 그 순간의 화면 증거를 남긴다(_capture_stall_diagnostics 참고).
             stall_count_in_loop += 1
@@ -2219,7 +2323,9 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
               f'이번 대기 {time.time() - wait_started_at:.2f}초(예전 고정 1.5초)', flush=True)
 
     if reached != 'payment':
-        return _fail(f'결제대상 확인 화면에 도달하지 못했습니다(마지막으로 본 화면 제목={last_titles}).', owner_masked)
+        # [2026-11-28] 18초 동안 [다음]을 몇 번 눌렀고 각각 어떻게 됐는지를 함께 남긴다 — 화면 상태(떠 있는 안내창 등)는 _fail이 붙이는 _diag_snapshot이 맡는다.
+        return _fail(f'결제대상 확인 화면에 도달하지 못했습니다(마지막으로 본 화면 제목={last_titles}). [다음] 클릭 기록: '
+                     + ('; '.join(click_timeline[-6:]) if click_timeline else '(한 번도 못 눌렀음)'), owner_masked)
     print('[진행] 결제대상 확인 화면 도달', flush=True)
 
     # [2026-10-07 수정 — 오류로그 #2111/#2112] 화면 제목이 먼저 바뀐 뒤 표가 그려지는 데 시간이 걸리는 PC에서
@@ -2456,18 +2562,86 @@ def _wait_until_page_has_focus(driver, timeout_seconds=3.0):
     return False
 
 
+# [2026-11-28 신규 — 사용자 요청 "무의미한 진단결과 말고 정확히 진단", 오류로그 #2394·#2380] 로그인화면의 아이디·비번칸이 "element not interactable"로 안 눌린 사례가
+# 4일 새 두 번 났는데(크롬 157·158 모두), 예외가 삼켜지거나 종류만 남아 왜 안 눌렸는지(숨김·크기 0·가려짐·막 그려지는 중) 알 수 없었다. 아래는 칸의 그 순간 상태를 읽어
+# 로그에 남기고, 눌릴 수 있게 될 때까지 짧게 기다리는 데 쓴다. 원인은 아직 확정하지 못했다 — 이 기록이 쌓여야 확정할 수 있다.
+_FIELD_STATE_JS = r"""
+var e = document.querySelector(arguments[0]);
+if (!e) return JSON.stringify({exists: false});
+try { e.scrollIntoView({block: 'center'}); } catch (x) {}
+var r = e.getBoundingClientRect(), s = getComputedStyle(e);
+var sized = r.width > 0 && r.height > 0;
+var top = sized ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+function desc(x) { return x ? (x.tagName + (x.id ? '#' + x.id : '') + (typeof x.className === 'string' && x.className ? '.' + x.className.trim().split(/\s+/).slice(0, 2).join('.') : '')) : null; }
+return JSON.stringify({exists: true, sized: sized, hidden: s.visibility === 'hidden' || s.display === 'none', opacity: s.opacity,
+  disabled: !!e.disabled, readOnly: !!e.readOnly, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+  viewport: [innerWidth, innerHeight], onTop: !!top && (top === e || e.contains(top)), coveredBy: (top && !(top === e || e.contains(top))) ? desc(top) : null,
+  pageHasFocus: document.hasFocus(), readyState: document.readyState});
+"""
+
+
+def _read_field_state(driver, selector):
+    """칸의 지금 상태를 dict로. 읽지 못하면 {'error': ...}(진단 전용이라 예외를 밖으로 내지 않는다)."""
+    try:
+        return json.loads(driver.execute_script(_FIELD_STATE_JS, selector))
+    except Exception as e:
+        return {'error': f'{type(e).__name__}'}
+
+
+def _field_state_is_interactable(state):
+    return bool(state.get('exists') and state.get('sized') and not state.get('hidden') and not state.get('disabled')
+                and not state.get('readOnly') and state.get('onTop'))
+
+
+def _describe_field_state(state):
+    """_read_field_state() 결과를 로그·실패 메시지용 한 줄로(눌릴 수 없는 이유가 앞에 오게)."""
+    if state.get('error'):
+        return f'칸 상태 읽기 실패({state["error"]})'
+    if not state.get('exists'):
+        return '칸이 화면에 없음'
+    reasons = []
+    if not state.get('sized'):
+        reasons.append('크기 0')
+    if state.get('hidden'):
+        reasons.append('숨김')
+    if state.get('disabled'):
+        reasons.append('비활성')
+    if state.get('readOnly'):
+        reasons.append('읽기전용')
+    if state.get('sized') and not state.get('onTop'):
+        reasons.append(f'다른 요소가 가림({state.get("coveredBy") or "화면 밖/판별불가"})')
+    return (('눌릴 수 없는 이유=' + ','.join(reasons)) if reasons else '눌릴 수 있는 상태') + \
+        f' / 위치·크기={state.get("rect")} 화면={state.get("viewport")} 투명도={state.get("opacity")} 페이지포커스={state.get("pageHasFocus")} 로딩={state.get("readyState")}'
+
+
+def _wait_until_field_interactable(driver, selector, timeout_seconds=5.0):
+    """칸이 눌릴 수 있는 상태(크기 있음·보임·활성·다른 요소가 안 가림)가 될 때까지 기다린다. 시간 안에 안 되어도 예외 없이 마지막 상태를 돌려준다
+    (호출부가 예전처럼 그대로 입력을 시도한다 — 이 대기는 막 그려지는 중이던 경우만 구제하고, 아니면 왜 안 눌렸는지 상태를 남기는 것이 목적).
+    @return (눌릴 수 있게 됐는가, 마지막으로 읽은 상태 dict)"""
+    deadline = time.time() + timeout_seconds
+    state = _read_field_state(driver, selector)
+    while not _field_state_is_interactable(state) and time.time() < deadline:
+        time.sleep(0.2)
+        state = _read_field_state(driver, selector)
+    return _field_state_is_interactable(state), state
+
+
 def _type_login_id_with_verification(driver, selector, value, attempts=3):
     """로그인 아이디칸에 입력하고, 칸의 값이 실제로 입력값과 같은지 읽어서 확인한다. 다르면(앞쪽 글자 유실 등)
     다시 입력한다. 요소는 시도마다 새로 찾는다(그 사이 화면이 다시 그려져도 낡은 참조로 실패하지 않게).
     @return bool 값이 맞게 들어간 것을 확인했으면 True"""
-    for _ in range(attempts):
+    for attempt_no in range(1, attempts + 1):
         try:
             el = driver.find_element(By.CSS_SELECTOR, selector)
             _type_into_field(driver, el, value)
             time.sleep(0.2)
             if (driver.find_element(By.CSS_SELECTOR, selector).get_attribute('value') or '') == value:
                 return True
-        except WebDriverException:
+            print(f'[진단] 아이디 입력 {attempt_no}번째 시도 — 입력은 됐지만 칸의 값이 입력값과 다름(앞쪽 글자 유실 등)', flush=True)
+        except WebDriverException as e:
+            # [2026-11-28] 예전엔 여기서 예외를 조용히 삼켜 3번 다 실패해도 이유가 로그에 없었다(#2394) — 예외 종류와 그 순간 칸 상태를 남긴다
+            first_line = (str(e).strip().splitlines() or [''])[0][:160]
+            print(f'[진단] 아이디 입력 {attempt_no}번째 시도 실패({type(e).__name__}) {first_line} / {_describe_field_state(_read_field_state(driver, selector))}', flush=True)
             time.sleep(0.5)
             continue
     return False
@@ -2499,9 +2673,14 @@ def _prefill_login_page_credentials(driver, credentials):
     if not _wait_until_page_has_focus(driver):
         print('[진행] 페이지가 3초 안에 포커스를 받지 못함 — 그대로 아이디/비번 입력 시도', flush=True)
     id_selector = 'input[id$="sbx_user_id_g___input"]'
+    pw_selector = 'input[id$="sct_mbr_pw_g"]'
     try:
         id_input = driver.find_element(By.CSS_SELECTOR, id_selector)
         if id_input.is_displayed() and not id_input.get_attribute('value'):
+            # [2026-11-28] 칸이 막 그려지는 중이거나 가려져 있으면 눌릴 때까지 최대 5초 기다린다(#2394·#2380 — _FIELD_STATE_JS 위 주석). 시간 안에 안 돼도 예전처럼 그대로 시도한다.
+            id_ready, id_state = _wait_until_field_interactable(driver, id_selector)
+            if not id_ready:
+                print(f'[진단] 아이디칸이 5초 안에 눌릴 수 있는 상태가 되지 않음 — {_describe_field_state(id_state)}', flush=True)
             if _type_login_id_with_verification(driver, id_selector, iros_id):
                 print('[진행] 아이디 입력 확인됨', flush=True)
             else:
@@ -2509,9 +2688,17 @@ def _prefill_login_page_credentials(driver, credentials):
     except NoSuchElementException:
         pass
     try:
-        pw_input = driver.find_element(By.CSS_SELECTOR, 'input[id$="sct_mbr_pw_g"]')
+        pw_input = driver.find_element(By.CSS_SELECTOR, pw_selector)
         if pw_input.is_displayed() and not pw_input.get_attribute('value'):
-            _type_into_field(driver, pw_input, iros_pw)
+            pw_ready, pw_state = _wait_until_field_interactable(driver, pw_selector)
+            if not pw_ready:
+                print(f'[진단] 비밀번호칸이 5초 안에 눌릴 수 있는 상태가 되지 않음 — {_describe_field_state(pw_state)}', flush=True)
+            try:
+                _type_into_field(driver, pw_input, iros_pw)
+            except (ElementNotInteractableException, ElementClickInterceptedException) as e:
+                # [2026-11-28] 셀레니움 예외 글자("element not interactable")만으로는 왜인지 알 수 없어(#2394), 그 순간 칸 상태를 붙여 실패 사유에 남긴다.
+                # 창 닫힘·세션 끊김(NoSuchWindow 등)은 호출부가 따로 구분하므로 이 둘만 바꾼다. 흐름은 예전과 같이 실패로 끝난다.
+                raise RuntimeError(f'로그인화면 비밀번호칸 입력 실패({type(e).__name__}) — {_describe_field_state(_read_field_state(driver, pw_selector))}') from e
     except NoSuchElementException:
         pass
     try:
@@ -3844,7 +4031,8 @@ def issue_real_estate_register(payload, credentials, options=None):
         return result
     except Exception as e:
         print(f'[오류] issue_real_estate_register 중 예외 발생: {type(e).__name__}: {e}', flush=True)
-        result['message'] = f'자동화 중 오류({type(e).__name__}): {e} | {_diag_snapshot(driver)}'
+        # [2026-11-28] 예외가 난 함수·줄(_exception_location)을 종류 바로 뒤에 붙인다 — 셀레니움 Stacktrace는 심볼이 없어 어느 단계인지 알 수 없었다(#2394)
+        result['message'] = f'자동화 중 오류({type(e).__name__}, 위치={_exception_location(e) or "확인불가"}): {e} | {_diag_snapshot(driver)}'
         return result
     finally:
         # [2026-09-13 추가 — 사용자 요청] 실패(result['ok']=False)했는데 사람이 스스로 창을 닫은
@@ -4121,7 +4309,7 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
         return {'ok': False, 'message': USER_CLOSED_WINDOW_MESSAGE, 'user_cancelled': True, 'results': results}
     except Exception as e:
         print(f'[오류] issue_real_estate_registers_bulk 중 예외 발생: {type(e).__name__}: {e}', flush=True)
-        failure_message = f'자동화 중 오류({type(e).__name__}): {e} | {_diag_snapshot(driver)}'
+        failure_message = f'자동화 중 오류({type(e).__name__}, 위치={_exception_location(e) or "확인불가"}): {e} | {_diag_snapshot(driver)}'  # 위치: 위 단건 발급의 같은 줄 주석 참고(2026-11-28)
         return {'ok': False, 'message': failure_message, 'user_cancelled': False, 'results': results}
     finally:
         # [issue_real_estate_register()와 동일] 실패했는데 사람이 스스로 창을 닫은 경우가 아니면,
