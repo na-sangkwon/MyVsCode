@@ -1069,6 +1069,14 @@ REGISTER_EXTRA_LIST_PATTERNS = {
 }
 # 직원이 아무것도 고르지 않은(payload에 extra_lists가 없는 자동 발급 등) 경우의 기본값 — 2026-11-19부터 항상 체크해 온 공동담보만 유지한다.
 DEFAULT_REGISTER_EXTRA_LISTS = ['공동담보/전세목록']
+# [2026-11-29] 항목을 직접 골라야 하는 추가사항 목록 → 등기소 화면의 구역(<section><h4>) 제목 글자. 이 두 목록을 체크하면 등기소가 다음 화면에서 목록 항목을 고르게 하고,
+# 하나도 안 고르면 "매매목록 선택되지 않았습니다. 그대로 진행하시겠습니까?" 안내창을 띄운다(272628 실패 — 2026-11-29 진행로그·스크린샷으로 확인).
+# 공동담보/전세목록은 같은 화면에 구역이 있어도 안내창이 뜨지 않았다(항목을 고르게 하지 않는 것으로 보임 — 이번 로그로는 거기까지만 확인).
+EXTRA_LISTS_NEEDING_ITEM_SELECTION = {'매매목록': '매매목록', '영구보존문서목록': '영구보존문서목록'}
+# 등기소 열람수수료(원) — 결제 전 결제대상 화면의 줄 금액이 이 값과 다르면 자동으로 결제하지 않고 멈춘다(추가사항 목록·항목 선택이 금액에 영향을 주는지 모르기 때문).
+# 2026-11 인상 후 1,100원(2026-11-25 실측).
+# ⚠️ web/_shared/document_issue_request.js의 IROS_VIEW_FEE_WON, chrome_extension/iros_autofill/content_iros.js의 같은 이름 상수와 같은 값 — 또 바뀌면 셋 다 고칠 것.
+IROS_VIEW_FEE_WON = 1100
 
 
 def _ensure_register_extra_lists_checked(driver, wanted_lists):
@@ -1124,6 +1132,112 @@ def _ensure_register_extra_lists_checked(driver, wanted_lists):
         for name in wanted_lists:
             results.setdefault(name, 'error')
     return results
+
+
+# 제목(<h4>) 바로 뒤 ~ 다음 제목 앞 사이의 체크박스를 "전체선택(머리)"과 "항목(선택)"으로 가른다 — 라벨 글자 기준은 _DESCRIBE_SCREEN_JS(실화면에서 전체선택 2·항목 5로 읽힌 것 확인)와 같다.
+# [2026-11-29 수정 — 실화면 재시험으로 확인] 처음엔 제목이 든 <section> 안에서 체크박스를 찾았는데, 실제 화면에서는 항목 표가 제목 구역 안이 아니라 그 바깥에 있어 하나도 못 찾았다("고를 항목이 없어 그대로 진행"
+# → 등기소가 "매매목록 선택되지 않았습니다"로 다시 막음). 그래서 DOM 안팎과 무관하게 문서 순서로 "이 제목 다음에 나오는 체크박스"를 그 제목의 것으로 본다.
+_LIST_SECTION_CHECKBOXES_JS = r"""
+var target = arguments[0];
+var base = document.getElementById(arguments[1]);
+function norm(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+function vis(e) {
+  if (!e) return false;
+  var r = e.getBoundingClientRect(), s = getComputedStyle(e);
+  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+}
+var titles = Array.prototype.slice.call(base.querySelectorAll('section h4')).filter(vis);
+var idx = titles.indexOf(target);
+var next = idx >= 0 ? titles[idx + 1] : null;
+var headers = [], items = [];
+base.querySelectorAll('input[type="checkbox"]').forEach(function (c) {
+  if (!(target.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING)) return;          // 이 제목보다 앞에 있는 칸
+  if (next && (next.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING)) return;     // 다음 제목 뒤에 있는 칸
+  if (!vis(c) && !(c.parentElement && vis(c.parentElement))) return;
+  var lab = norm((document.querySelector('label[for="' + c.id + '"]') || {}).textContent || (c.parentElement ? c.parentElement.textContent : ''));
+  if (lab.indexOf('전체선택') !== -1) headers.push(c);
+  else if (lab === '선택') items.push(c);
+});
+return [headers, items];
+"""
+
+
+def _current_popup_texts(driver):
+    """지금 떠 있는 등기소 안내창들의 문구를 읽는다(없으면 빈 리스트). _DESCRIBE_SCREEN_JS가 안내창 글자(버튼 글자는 뗀 것)를 이미 만들어 주므로 그 결과의 popups만 쓴다.
+    화면을 막 갈아끼우는 중이라 읽지 못하면 빈 리스트 — 호출부는 "안내창 없음"으로 보고 원래 흐름을 이어간다."""
+    try:
+        info = json.loads(driver.execute_script(_DESCRIBE_SCREEN_JS, BASE))
+        return [str(p.get('text') or '') for p in (info.get('popups') or [])]
+    except Exception:
+        return []
+
+
+def _click_checkbox_via_label_or_box(driver, box):
+    """WebSquare 체크박스는 input을 직접 누르면 안 먹히는 경우가 있어 라벨(없으면 input)을 누른다(_ensure_register_extra_lists_checked와 같은 방식)."""
+    box_id = box.get_attribute('id') or ''
+    labels = driver.find_elements(By.CSS_SELECTOR, f'label[for="{box_id}"]') if box_id else []
+    _click_with_fallback(driver, labels[0] if labels else box)
+
+
+def _select_all_items_of_extra_list_sections(driver, wanted_lists):
+    """[2026-11-29 신규 — 사용자 요청 "선택된 목록들을 모두 함께 발급"] 직원이 고른 매매목록·영구보존문서목록의 항목을 전부 체크한다.
+
+    [왜] 이 목록을 체크하면 등기소가 다음 화면에서 목록 항목을 고르게 하고, 하나도 안 고르면 "그대로 진행하시겠습니까?" 안내창으로 막아 발급이 실패했다(272628).
+    "목록을 함께 받는다"는 선택의 뜻이 그 건물의 목록 전부이므로 머리의 [전체선택]을 누르고, 안 먹히면 항목을 하나씩 누른다.
+    [확인 못 한 점] 항목을 골랐을 때 열람수수료가 달라지는지는 모른다 — 그래서 결제 전에 금액을 다시 확인해 기준(IROS_VIEW_FEE_WON)과 다르면 결제하지 않는다.
+    @return {목록이름: 'all_selected'|'no_items'|'section_not_found'|'partial'|'error'}
+    """
+    results = {}
+    for name in wanted_lists:
+        key = EXTRA_LISTS_NEEDING_ITEM_SELECTION.get(name)
+        if not key:
+            continue
+        try:
+            target_title = None
+            for h4 in driver.find_elements(By.CSS_SELECTOR, f'#{BASE} section h4'):
+                try:
+                    if h4.is_displayed() and key in (h4.text or ''):
+                        target_title = h4
+                        break
+                except StaleElementReferenceException:
+                    continue
+            if target_title is None:
+                results[name] = 'section_not_found'
+                continue
+            headers, items = driver.execute_script(_LIST_SECTION_CHECKBOXES_JS, target_title, BASE)
+            if not items and not headers:
+                results[name] = 'no_items'   # 고를 항목이 없는 목록 — 등기소도 안내창을 띄우지 않을 것으로 보지만, 그 부분은 진행하며 확인한다
+                try:
+                    all_checks = json.loads(driver.execute_script(_DESCRIBE_SCREEN_JS, BASE)).get('checks')
+                except Exception:
+                    all_checks = None
+                print(f'[진행] 추가사항 "{name}": 고를 항목이 없어 그대로 진행 (화면 전체 선택칸 현황={all_checks})', flush=True)
+                continue
+            if headers and not all(i.is_selected() for i in items):
+                _click_checkbox_via_label_or_box(driver, headers[0])
+                _wait_until_ready(driver, lambda: all(i.is_selected() for i in items), 2.0, label=f'{name} 전체선택')
+            for item_box in items:
+                if not item_box.is_selected():
+                    _click_checkbox_via_label_or_box(driver, item_box)
+                    _wait_until_ready(driver, item_box.is_selected, 1.5, label=f'{name} 항목 선택')
+            selected_count = sum(1 for i in items if i.is_selected())
+            results[name] = 'all_selected' if items and selected_count == len(items) else 'partial'
+            print(f'[진행] 추가사항 "{name}" 항목 선택 — {selected_count}/{len(items)}개 체크 (전체선택 칸 {len(headers)}개)', flush=True)
+        except Exception as e:
+            results[name] = 'error'
+            print(f'[진행] 추가사항 "{name}" 항목 선택 중 오류({type(e).__name__}): {e}', flush=True)
+    return results
+
+
+def _read_row_view_fee_won(tr):
+    """결제대상 표 한 줄의 열람수수료(원)를 읽는다 — 칸(td[data-col_id="view_fee"])을 못 찾거나 숫자가 없으면 None.
+    (chrome_extension/iros_autofill/content_iros.js가 같은 칸을 cell(tr, 'view_fee')로 읽는다.)"""
+    try:
+        cell = tr.find_element(By.CSS_SELECTOR, 'td[data-col_id="view_fee"]')
+        digits = re.sub(r'[^0-9]', '', cell.text or '')
+        return int(digits) if digits else None
+    except (NoSuchElementException, StaleElementReferenceException):
+        return None
 
 
 def _visible_result_rows(driver):
@@ -2274,6 +2388,7 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
     printed_titles = None
     was_loading = False
     stall_count_in_loop = 0   # [2026-11-20] [다음] 뒤 제목이 안 바뀐 횟수 — 아래 진단 기록용
+    item_selection_done = set()  # [2026-11-29] 항목 전체선택을 이미 마친 목록(같은 화면에서 [다음]을 여러 번 눌러도 다시 누르지 않게)
     click_timeline = []       # [2026-11-28] [다음] 클릭마다 "어느 화면에서 눌렀고 넘어갔나" — 실패 메시지에 요약해 붙이려고(진행로그를 안 열어도 정체 양상을 알 수 있게)
     while time.time() < titles_deadline:
         _guard_not_stuck_on_security_page(driver)
@@ -2302,6 +2417,26 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
             break
         if not any(k in t for t in titles for k in PASS_THROUGH_TITLES):
             return _fail(f'예상하지 못한 화면입니다 — {titles}', owner_masked)
+        # [2026-11-29] 등기소 안내창이 [다음]을 가리고 있으면 눌러 봐야 안 먹힌다 — 예전엔 "가림막이 5초 안 사라짐"을 두 번 기다리고서야(약 13초) 막연한 실패로 끝났다.
+        # 아는 두 안내창은 바로 사유를 밝히고 멈춘다(창은 호출부가 열어 둔다). 어느 쪽도 사람이 뜻을 모르는 채 [예]/[확인]을 자동으로 누르지 않는다.
+        for popup_text in _current_popup_texts(driver):
+            if '사전음영화' in popup_text:
+                return _fail('등기소가 "사전음영화 신청" 안내를 띄워 멈췄습니다 — 영구보존문서목록의 항목을 선택하면 뜨는 안내로, [확인]이 무엇을 신청하는지(추가 비용·처리 지연 여부)를 확인하지 못해 '
+                             '자동으로 누르지 않았습니다. 열린 등기소 창에서 내용을 보고 직접 진행하거나, 영구보존문서목록을 빼고 다시 신청해주세요.', owner_masked)
+            if '선택되지 않았습니다' in popup_text:
+                return _fail(f'등기소가 "{popup_text[:60]}" 안내를 띄워 멈췄습니다 — 고른 목록의 항목이 선택되지 않은 상태입니다. 열린 등기소 창에서 항목을 선택해 진행해주세요.', owner_masked)
+        # [2026-11-29] 직원이 고른 매매목록·영구보존문서목록의 구역이 보이면 [다음] 전에 항목을 전부 체크한다(안 하면 등기소가 "그대로 진행하시겠습니까?"로 막는다 — 위 상수 설명 참고).
+        if isinstance(explicit_extra_lists, list):
+            pending_lists = [n for n in explicit_extra_lists
+                             if n in EXTRA_LISTS_NEEDING_ITEM_SELECTION and n not in item_selection_done
+                             and any(EXTRA_LISTS_NEEDING_ITEM_SELECTION[n] in t for t in titles)]
+            if pending_lists:
+                selection_results = _select_all_items_of_extra_list_sections(driver, pending_lists)
+                item_selection_done.update(pending_lists)
+                not_done = [n for n, r in selection_results.items() if r in ('partial', 'error', 'section_not_found')]
+                if not_done:
+                    return _fail('선택한 추가사항의 항목을 모두 선택하지 못해 결제 전에 중단했습니다: ' + ', '.join(not_done)
+                                 + ' — 열린 등기소 창에서 직접 선택한 뒤 진행하거나, 해당 목록을 빼고 다시 신청해주세요.', owner_masked)
         nb3 = _next_button(driver)
         if not nb3:
             return _fail(f'[다음] 버튼을 찾지 못했습니다 — {titles}', owner_masked)
@@ -2408,7 +2543,10 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
             unique_no = m.group(0)
         print(f'[진행] 등기상 주소·고유번호 확인 완료 — 주소={addr_text}, 고유번호={unique_no}', flush=True)
         # 여기서 반드시 멈춘다 — [결제] 버튼은 절대 누르지 않는다(원본 크롬확장의 확고한 원칙).
-        return {'ok': True, 'address': addr_text, 'unique_no': unique_no, 'owner_masked': owner_masked, 'message': ''}
+        # [2026-11-29] 이 줄의 열람수수료 — 결제로 이어가는 호출부(issue_real_estate_register/일괄)가 기준(IROS_VIEW_FEE_WON)과 다르면 결제 전에 멈추는 데 쓴다. 조회만 하는 호출은 쓰지 않는다.
+        row_view_fee = _read_row_view_fee_won(tr)
+        print(f'[진행] 결제대상 줄 열람수수료 = {("%s원" % format(row_view_fee, ",")) if row_view_fee is not None else "읽지 못함"} (기준 {IROS_VIEW_FEE_WON:,}원)', flush=True)
+        return {'ok': True, 'address': addr_text, 'unique_no': unique_no, 'owner_masked': owner_masked, 'message': '', 'view_fee_won': row_view_fee}
 
     return _fail('결제대상 표에서 일치하는 줄을 찾지 못했습니다.', owner_masked)
 
@@ -3748,6 +3886,37 @@ def _alert_failure_and_keep_window_open(driver, message):
         pass
 
 
+# 실패한 등기소 창을 직원이 닫을 때까지 열어 두는 최대 시간(초) — 이 시간이 지나면 정리를 위해 닫는다
+FAILED_WINDOW_HOLD_MAX_SEC = 2 * 60 * 60
+
+
+def hold_failed_window_open_until_user_closes(driver, max_wait_sec=FAILED_WINDOW_HOLD_MAX_SEC):
+    """[2026-11-29 신규 — 사용자 요청 "오류가 났을 때 창을 강제로 닫지 말고 내가 확인할 수 있게"] 실패한 등기소 창을 직원이 닫을 때까지 이 프로세스가 붙들고 있는다.
+
+    [왜 필요한가 — 2026-11-29 실험으로 확인] _alert_failure_and_keep_window_open()이 "창을 열어 둔다"고 했지만, 이 프로그램은 실패 결과를 돌려주고 곧바로 끝났다.
+    selenium으로 띄운 크롬은 파이썬 프로세스가 끝나면 함께 닫힌다(알림을 띄운 크롬을 quit() 없이 종료하자 5초 뒤 크롬이 하나도 안 남았다) — 그래서 오류 알림과 등기소 안내창이
+    "잠깐 떴다가 사라졌다"(매물 272628). 호출부(local_helper/main.py)가 실패를 서버에 보고한 **뒤에** 이 함수를 불러, 창이 닫힐 때까지 기다리게 한다.
+    직원이 창을 닫으면(창 목록이 비거나 연결이 끊김) 바로 끝난다. 끝날 때 quit()으로 크롬·드라이버 프로세스를 정리한다.
+    """
+    print(f'[진행] 실패한 등기소 창을 직원이 닫을 때까지 열어 둠(최대 {max_wait_sec // 60}분)', flush=True)
+    deadline = time.time() + max_wait_sec
+    timed_out = True
+    while time.time() < deadline:
+        try:
+            if not driver.window_handles:
+                timed_out = False
+                break
+        except Exception:
+            timed_out = False   # 창이나 연결이 사라짐 — 직원이 닫은 것
+            break
+        time.sleep(2)
+    print('[진행] ' + ('최대 대기 시간이 지나 실패한 창을 닫음' if timed_out else '직원이 실패한 창을 닫음'), flush=True)
+    try:
+        driver.quit()
+    except Exception:
+        pass
+
+
 def issue_real_estate_register(payload, credentials, options=None):
     """
     [2026-09-07 신규] 등기부등본을 로그인부터 결제·열람·다운로드까지 전체 발급한다.
@@ -3903,6 +4072,17 @@ def issue_real_estate_register(payload, credentials, options=None):
             result['ok'] = True
             return result
 
+        # [2026-11-29] 결제 전 수수료 확인 — 추가사항 목록(매매목록·영구보존문서목록)과 그 항목 선택이 열람수수료에 영향을 주는지 모르므로, 금액이 기준과 다르면 자동으로 결제하지 않고 멈춘다.
+        # 금액을 못 읽은 경우도 항목을 고르는 목록을 선택했다면 멈춘다(돈이 걸린 확인을 건너뛰지 않기 위함). 멈춘 창은 위 finally가 열어 두므로 직원이 화면에서 보고 직접 진행할 수 있다.
+        view_fee = target.get('view_fee_won')
+        chosen_lists = payload.get('extra_lists') if isinstance(payload.get('extra_lists'), list) else []
+        if view_fee is not None and view_fee != IROS_VIEW_FEE_WON:
+            result['message'] = (f'열람수수료가 {view_fee:,}원으로 기준({IROS_VIEW_FEE_WON:,}원)과 달라 결제하지 않고 멈췄습니다 — 고른 추가사항({", ".join(chosen_lists) or "없음"})이 '
+                                 f'금액에 영향을 줬을 수 있습니다. 화면에서 금액을 확인한 뒤 직접 진행하거나 목록을 빼고 다시 신청해주세요.')
+            return result
+        if view_fee is None and any(n in EXTRA_LISTS_NEEDING_ITEM_SELECTION for n in chosen_lists):
+            result['message'] = '열람수수료를 읽지 못해 결제하지 않고 멈췄습니다 — 매매목록·영구보존문서목록을 고른 경우 금액 확인이 필요합니다. 화면에서 금액을 확인한 뒤 직접 진행해주세요.'
+            return result
         # [결제대상 확인] 화면의 [결제] — 아직 청구되지 않는다(로그인 팝업/결제 준비 화면으로 이어질
         # 뿐인 버튼, content_iros.js::proceedToPaymentScreen() 주석 참고).
         print('[진행] [결제] 버튼(첫 번째) 클릭 — 아직 청구되지 않음', flush=True)
@@ -4045,6 +4225,8 @@ def issue_real_estate_register(payload, credentials, options=None):
         if not result['ok'] and not result.get('user_cancelled'):
             _alert_failure_and_keep_window_open(driver, result['message'])
             close_when_done = False
+            # [2026-11-29] 이 함수가 끝나면 프로세스(와 크롬)도 곧 끝나므로, 호출부가 실패를 보고한 뒤 hold_failed_window_open_until_user_closes()로 창을 붙들 수 있게 드라이버를 넘긴다.
+            result['driver_left_open'] = driver
         if close_when_done:
             # [2026-10-20 추가 — "등기소 창 이어 쓰기"] 성공했고 호출부가 보관을 원하면 닫지 않고 창을 전부 숨겨 돌려준다(위 options
             # 'keep_browser_after_success' 설명 참고). 숨기다 실패하면 보관하지 않고 예전처럼 닫는다.
@@ -4129,12 +4311,15 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
     results = [{'ok': False, 'file_path': '', 'address': '', 'unique_no': '', 'owner_masked': '', 'message': ''}
                for _ in items]
     failure_message = ''
+    failed_result_holder = {}  # [2026-11-29] 최상위 실패 결과를 담아 두었다가 finally에서 "열어 둔 창"(driver_left_open)을 얹는다 — 단건과 같은 이유
 
     def _fail_all(message):
         nonlocal failure_message
         failure_message = message
         print(f'[오류] {message}', flush=True)
-        return {'ok': False, 'message': message, 'user_cancelled': False, 'results': results}
+        failed = {'ok': False, 'message': message, 'user_cancelled': False, 'results': results}
+        failed_result_holder['result'] = failed
+        return failed
 
     try:
         print(f'[진행] issue_real_estate_registers_bulk 시작 — {len(items)}건', flush=True)
@@ -4197,6 +4382,10 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
                           'message': add_result.get('message', '')}
             if not add_result.get('ok'):
                 return _fail_all(f'{i + 1}번째 매물 결제대상 추가 실패 — {add_result.get("message", "")} (돈이 걸리기 전이라 안전합니다)')
+            # [2026-11-29] 단건과 같은 결제 전 수수료 확인 — 기준과 다르거나 못 읽은 줄이 있으면 결제 전에 전체 중단한다(돈이 걸리기 전).
+            add_fee = add_result.get('view_fee_won')
+            if add_fee is not None and add_fee != IROS_VIEW_FEE_WON:
+                return _fail_all(f'{i + 1}번째 매물의 열람수수료가 {add_fee:,}원으로 기준({IROS_VIEW_FEE_WON:,}원)과 달라 결제하지 않고 멈췄습니다 (돈이 걸리기 전이라 안전합니다)')
 
         # [전체선택 → 결제] 결제(열람수수료x건수)는 아직 청구되지 않는다(로그인 팝업/결제 준비 화면으로
         # 이어질 뿐인 버튼 — issue_real_estate_register()와 동일).
@@ -4310,7 +4499,9 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
     except Exception as e:
         print(f'[오류] issue_real_estate_registers_bulk 중 예외 발생: {type(e).__name__}: {e}', flush=True)
         failure_message = f'자동화 중 오류({type(e).__name__}, 위치={_exception_location(e) or "확인불가"}): {e} | {_diag_snapshot(driver)}'  # 위치: 위 단건 발급의 같은 줄 주석 참고(2026-11-28)
-        return {'ok': False, 'message': failure_message, 'user_cancelled': False, 'results': results}
+        failed = {'ok': False, 'message': failure_message, 'user_cancelled': False, 'results': results}
+        failed_result_holder['result'] = failed
+        return failed
     finally:
         # [issue_real_estate_register()와 동일] 실패했는데 사람이 스스로 창을 닫은 경우가 아니면,
         # 사유를 알림창으로 띄우고 창을 열어둔다 — 담당자가 왜 멈췄는지 그 자리에서 바로 읽을 수
@@ -4318,6 +4509,8 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
         if failure_message:
             _alert_failure_and_keep_window_open(driver, failure_message)
             close_when_done = False
+            if 'result' in failed_result_holder:
+                failed_result_holder['result']['driver_left_open'] = driver  # [2026-11-29] 호출부가 실패 보고 뒤 창을 붙들게 한다(단건과 같은 이유)
         if close_when_done:
             try:
                 driver.quit()
