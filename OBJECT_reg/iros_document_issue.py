@@ -1172,6 +1172,170 @@ def _current_popup_texts(driver):
         return []
 
 
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+# [2026-11-29 신규 — 사용자 요청] 영구보존문서(도면·신탁원부 등)의 사전음영화 신청 자동화.
+# [실측한 흐름 — 매물 272628, 본섭 계정, 결제 없이 진행] 영구보존문서목록의 항목을 고르고 [다음]을 누르면 등기소가 "사전음영화 신청을 계속하시겠습니까?"(취소/확인)를 띄운다. [확인]을 누르면 결제가 아니라
+# 별도의 "음영화 신청" 화면(제목 "영구보존문서 음영화 신청대상목록"·"음영화 신청인 정보입력")으로 넘어가고, 거기서 [신청] → "신청인 정보가 없거나…"(휴대폰 미입력 때만, 확인/취소) → "음영화신청이 완료되었습니다.
+# 음영화 요청결과 화면으로 이동합니다."(확인) → "음영화 요청결과" 탭에 [처리중]으로 올라온다. 이 탭의 [상세]에서 신청번호·완료예정일시를 읽는다(272628: 일요일 접수에 완료예정 3일 뒤).
+# 접수는 무료이고, 처리완료 뒤 같은 탭에서 열람수수료(1,100원)를 [결제]해 열람한다(수령은 아래 수령 함수 참고 — 이 파일은 접수까지).
+# 휴대폰번호(선택 입력)를 넣고 SMS 수신 동의에 체크하면 완료 즉시 통지된다 — 번호는 호출부(payload.pre_imaging_phone)가 정한다. 비우면 통지 없이 접수된다.
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+PRE_IMAGING_POPUP_KEY = '사전음영화'
+_PRE_IMAGING_NO_NOTICE_POPUP_KEY = '신청인 정보가 없거나'
+_PRE_IMAGING_DONE_POPUP_KEY = '음영화신청이 완료되었습니다'
+_PRE_IMAGING_FORM_TITLE = '음영화 신청인 정보입력'
+
+_FIND_POPUP_BUTTON_JS = r"""
+var key = arguments[0], label = arguments[1];
+function vis(e) { if (!e) return false; var r = e.getBoundingClientRect(), s = getComputedStyle(e);
+  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }
+var wins = Array.prototype.slice.call(document.querySelectorAll('div.w2window')).filter(vis).filter(function (w) {
+  var p = w.parentElement; return !(p && p.closest && p.closest('div.w2window')); });
+for (var i = 0; i < wins.length; i++) {
+  var w = wins[i];
+  if ((w.innerText || '').indexOf(key) === -1) continue;
+  var cands = Array.prototype.slice.call(w.querySelectorAll('a, button, input[type="button"]')).filter(vis).filter(function (b) {
+    return String(b.innerText || b.value || '').replace(/\s+/g, ' ').trim() === label; });
+  if (cands.length) return cands[0];
+}
+return null;
+"""
+
+# 음영화 요청결과 표에서 이 부동산(고유번호)의 줄들 — 신청일시가 가장 늦은 줄의 [상세] 버튼을 함께 돌려준다
+_PRE_IMAGING_ROWS_JS = r"""
+var root = document.getElementById(arguments[0]), uniq = arguments[1];
+function norm(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+function vis(e) { var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+var rows = [];
+root.querySelectorAll('tr').forEach(function (tr) {
+  var t = norm(tr.innerText);
+  if (t.indexOf(uniq) === -1 || !vis(tr)) return;
+  var btn = Array.prototype.slice.call(tr.querySelectorAll('a, button, input[type="button"]')).filter(function (b) {
+    return norm(b.innerText || b.value) === '상세' && vis(b); })[0];
+  if (!btn) return;
+  var m = t.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2})/);
+  var st = t.match(/(접수|처리중|처리완료)/);
+  rows.push({text: t, requested_at: m ? m[1] : '', status: st ? st[1] : '', btn: btn});
+});
+rows.sort(function (a, b) { return a.requested_at < b.requested_at ? 1 : (a.requested_at > b.requested_at ? -1 : 0); });
+return rows;
+"""
+
+
+def _click_popup_button_by_text(driver, popup_key, button_label):
+    """popup_key 글자가 든 안내창 안의 button_label 버튼을 누른다 — 창 안에서만 찾아 다른 "확인" 버튼을 잘못 누르지 않는다. 눌렀으면 True."""
+    el = driver.execute_script(_FIND_POPUP_BUTTON_JS, popup_key, button_label)
+    if el is None:
+        return False
+    _click_with_fallback(driver, el)
+    return True
+
+
+def _wait_for_popup_containing(driver, key, timeout):
+    """key 글자가 든 안내창이 뜰 때까지(최대 timeout초) 기다린다. 떴으면 그 문구, 아니면 None."""
+    end = time.time() + timeout
+    while time.time() < end:
+        for text in _current_popup_texts(driver):
+            if key in text:
+                return text
+        time.sleep(0.2)
+    return None
+
+
+def _fill_pre_imaging_phone(driver, phone_digits):
+    """신청인 정보(휴대폰번호)를 넣고 SMS 수신 동의에 체크한다 — 완료 즉시 통지를 받기 위함. 화면 칸 구성은 2026-11-29 실화면 확인: 식별번호 선택(010 등) + 나머지 번호 입력칸 + 'SMS 수신 동의' 체크박스."""
+    digits = re.sub(r'[^0-9]', '', phone_digits or '')
+    if len(digits) < 10 or not digits.startswith('01'):
+        return False
+    prefix, rest = digits[:3], digits[3:]
+    Select(driver.find_element(By.ID, f'{BASE}_sel_ptbl_telno_idn_no_input_0')).select_by_visible_text(prefix)
+    field = driver.find_element(By.ID, f'{BASE}_sbx_ptbl_telno_dtl___input')
+    field.clear()
+    field.send_keys(rest)
+    consent = driver.find_element(By.ID, f'{BASE}_chk_sms_recv_yn_input_0')
+    if not consent.is_selected():
+        _click_checkbox_via_label_or_box(driver, consent)
+        _wait_until_ready(driver, consent.is_selected, 2.0, label='SMS 수신 동의 체크')
+    return bool(field.get_attribute('value')) and consent.is_selected()
+
+
+def _read_pre_imaging_request_detail(driver, unique_no):
+    """"음영화 요청결과" 탭에서 이 부동산의 가장 최근 신청 줄을 찾아 [상세]를 열어 신청번호·완료예정일시를 읽고 상세창을 닫는다(아무것도 바꾸지 않는다).
+    @return {'request_no','expected_at','status','requested_at'} 또는 None"""
+    rows = driver.execute_script(_PRE_IMAGING_ROWS_JS, BASE, unique_no) or []
+    if not rows:
+        return None
+    newest = rows[0]
+    _click_with_fallback(driver, newest['btn'])
+    detail = _wait_for_popup_containing(driver, '음영화 신청내역', 6)
+    # [2026-11-29 실제 시험으로 확인] 상세창은 제목이 먼저 뜨고 신청번호·완료예정일시 칸은 조금 뒤에 채워진다 — 제목만 보고 읽으면 신청번호가 비어 "접수는 됐는데 번호를 못 읽음"으로 실패했다(신청번호 2026-0254879).
+    # 번호가 읽힐 때까지 최대 6초 더 기다려 다시 읽는다.
+    if detail:
+        fill_deadline = time.time() + 6
+        while not re.search(r'신청번호\s*(\d{4}-\d+)', detail) and time.time() < fill_deadline:
+            time.sleep(0.25)
+            detail = next((x for x in _current_popup_texts(driver) if '음영화 신청내역' in x), detail)
+    info = {'request_no': '', 'expected_at': '', 'status': newest.get('status', ''), 'requested_at': newest.get('requested_at', '')}
+    if detail:
+        m_no = re.search(r'신청번호\s*(\d{4}-\d+)', detail)
+        m_at = re.search(r'완료예정일시\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})', detail)
+        info['request_no'] = m_no.group(1) if m_no else ''
+        info['expected_at'] = re.sub(r'\s+', ' ', m_at.group(1)) if m_at else ''
+        _click_popup_button_by_text(driver, '음영화 신청내역', '창닫기')
+    return info
+
+
+def _request_pre_imaging(driver, phone=''):
+    """[2026-11-29 신규] 지금 떠 있는 "사전음영화 신청을 계속하시겠습니까?" 안내창에서 시작해 영구보존문서 음영화 신청을 접수하고, 접수 결과(신청번호·완료예정일시)를 읽어 돌려준다. 결제는 하지 않는다.
+
+    각 단계는 화면이 실제로 그 상태가 됐을 때만 다음으로 간다 — 예상과 다르면 멈추고 사유를 돌려준다(창은 호출부가 열어 둔다).
+    @return {'ok': True, 'request_no','expected_at','status','requested_at','unique_no','notice_phone': bool} 또는 {'ok': False, 'message'}"""
+    try:
+        if not _click_popup_button_by_text(driver, PRE_IMAGING_POPUP_KEY, '확인'):
+            return {'ok': False, 'message': '사전음영화 안내창의 [확인] 버튼을 찾지 못했습니다.'}
+        # 음영화 신청 화면(대상 목록 + 신청인 정보 입력)
+        _, _w = _wait_until_ready(driver, lambda: any(_PRE_IMAGING_FORM_TITLE in t for t in _visible_section_titles(driver)), 10.0, label='음영화 신청 화면', report_timeout=False)
+        if not any(_PRE_IMAGING_FORM_TITLE in t for t in _visible_section_titles(driver)):
+            return {'ok': False, 'message': f'음영화 신청 화면으로 넘어가지 않았습니다 — 화면: {_visible_section_titles(driver)}'}
+        page_text = driver.execute_script("var r=document.getElementById(arguments[0]); return r ? r.innerText : '';", BASE) or ''
+        m_unique = re.search(r'\d{4}-\d{4}-\d{6}', page_text)
+        unique_no = m_unique.group(0) if m_unique else ''
+        print(f'[진행] 음영화 신청 화면 도달 — 고유번호={unique_no or "읽지 못함"}', flush=True)
+        notice_phone = False
+        if phone:
+            notice_phone = _fill_pre_imaging_phone(driver, phone)
+            print(f'[진행] 음영화 신청인 휴대폰·SMS 수신동의 입력 {"완료" if notice_phone else "실패 — 통지 없이 진행"}', flush=True)
+        apply_btn = driver.find_element(By.ID, f'{BASE}_btn_appl')
+        _click_with_fallback(driver, apply_btn)
+        # [신청] 뒤에는 휴대폰을 안 넣었을 때만 "신청인 정보가 없거나…" 확인창이 뜨고, 이어서 "음영화신청이 완료되었습니다" 안내가 뜬다 — 먼저 오는 쪽을 따른다.
+        end = time.time() + 12
+        done_text = None
+        while time.time() < end:
+            texts = _current_popup_texts(driver)
+            if any(_PRE_IMAGING_DONE_POPUP_KEY in t for t in texts):
+                done_text = next(t for t in texts if _PRE_IMAGING_DONE_POPUP_KEY in t)
+                break
+            if any(_PRE_IMAGING_NO_NOTICE_POPUP_KEY in t for t in texts):
+                if phone and notice_phone:
+                    return {'ok': False, 'message': '휴대폰번호를 넣었는데도 "신청인 정보가 없거나" 안내가 떴습니다 — 번호 입력이 반영되지 않았습니다(접수하지 않고 멈춤).'}
+                _click_popup_button_by_text(driver, _PRE_IMAGING_NO_NOTICE_POPUP_KEY, '확인')   # 통지 없이 진행
+            time.sleep(0.25)
+        if done_text is None:
+            return {'ok': False, 'message': f'"음영화신청이 완료되었습니다" 안내가 뜨지 않았습니다 — 접수 여부를 등기소 [음영화 요청결과]에서 확인해주세요. | {_diag_snapshot(driver)}'}
+        _click_popup_button_by_text(driver, _PRE_IMAGING_DONE_POPUP_KEY, '확인')
+        # 음영화 요청결과 탭 — 방금 접수한 줄이 보이길 기다린다
+        _wait_until_ready(driver, lambda: bool(unique_no) and bool(driver.execute_script(_PRE_IMAGING_ROWS_JS, BASE, unique_no)), 12.0,
+                          label='음영화 요청결과 줄', report_timeout=False)
+        info = _read_pre_imaging_request_detail(driver, unique_no) if unique_no else None
+        if not info or not info.get('request_no'):
+            return {'ok': False, 'message': f'음영화 신청은 접수됐지만 신청번호를 읽지 못했습니다 — 등기소 [음영화 요청결과]에서 확인해주세요. | {_diag_snapshot(driver)}'}
+        info.update({'ok': True, 'unique_no': unique_no, 'notice_phone': notice_phone})
+        print(f'[진행] 음영화 신청 접수 완료 — 신청번호={info["request_no"]}, 완료예정={info["expected_at"]}, 처리상태={info["status"]}', flush=True)
+        return info
+    except Exception as e:
+        return {'ok': False, 'message': f'음영화 신청 중 오류({type(e).__name__}): {e}'}
+
+
 def _click_checkbox_via_label_or_box(driver, box):
     """WebSquare 체크박스는 input을 직접 누르면 안 먹히는 경우가 있어 라벨(없으면 input)을 누른다(_ensure_register_extra_lists_checked와 같은 방식)."""
     box_id = box.get_attribute('id') or ''
@@ -1185,7 +1349,7 @@ def _select_all_items_of_extra_list_sections(driver, wanted_lists):
     [왜] 이 목록을 체크하면 등기소가 다음 화면에서 목록 항목을 고르게 하고, 하나도 안 고르면 "그대로 진행하시겠습니까?" 안내창으로 막아 발급이 실패했다(272628).
     "목록을 함께 받는다"는 선택의 뜻이 그 건물의 목록 전부이므로 머리의 [전체선택]을 누르고, 안 먹히면 항목을 하나씩 누른다.
     [확인 못 한 점] 항목을 골랐을 때 열람수수료가 달라지는지는 모른다 — 그래서 결제 전에 금액을 다시 확인해 기준(IROS_VIEW_FEE_WON)과 다르면 결제하지 않는다.
-    @return {목록이름: 'all_selected'|'no_items'|'section_not_found'|'partial'|'error'}
+    @return {목록이름: 'all_selected'|'no_items'|'already_imaging'|'section_not_found'|'partial'|'error'}
     """
     results = {}
     for name in wanted_lists:
@@ -1213,16 +1377,33 @@ def _select_all_items_of_extra_list_sections(driver, wanted_lists):
                     all_checks = None
                 print(f'[진행] 추가사항 "{name}": 고를 항목이 없어 그대로 진행 (화면 전체 선택칸 현황={all_checks})', flush=True)
                 continue
-            if headers and not all(i.is_selected() for i in items):
+            # [2026-11-29 실제 시험으로 확인] 이미 음영화 신청이 접수돼 처리 중인 영구보존문서는 등기소가 항목 체크박스를 비활성으로 두고 "체크박스가 비활성화된 영구보존문서는 현재 음영화 처리 중으로
+            # 선택이 불가합니다"라고 안내한다(272628 — 같은 부동산에 다시 신청하려던 시험). 고를 수 없는 건 실패가 아니라 "이미 접수돼 기다리는 중"이므로, 고를 수 있는 항목만 고르고
+            # 전부 비활성이면 'already_imaging'으로 알린다(음영화가 아닌 이유로 비활성이면 예전처럼 partial).
+            selectable_items = [i for i in items if i.is_enabled()]
+            if items and not selectable_items:
+                section_text = driver.execute_script("var s=arguments[0].closest('section')||arguments[0].parentElement;return s?s.innerText:'';", target_title) or ''
+                results[name] = 'already_imaging' if '음영화' in section_text else 'partial'
+                print(f'[진행] 추가사항 "{name}" 항목 {len(items)}개가 모두 비활성 — ' + ('등기소가 음영화 처리 중이라고 안내함(이미 접수된 신청이 있음)' if results[name] == 'already_imaging' else '이유 불명'), flush=True)
+                continue
+            if headers and not all(i.is_selected() for i in selectable_items):
                 _click_checkbox_via_label_or_box(driver, headers[0])
-                _wait_until_ready(driver, lambda: all(i.is_selected() for i in items), 2.0, label=f'{name} 전체선택')
-            for item_box in items:
+                _wait_until_ready(driver, lambda: all(i.is_selected() for i in selectable_items), 2.0, label=f'{name} 전체선택')
+            for item_box in selectable_items:
                 if not item_box.is_selected():
                     _click_checkbox_via_label_or_box(driver, item_box)
                     _wait_until_ready(driver, item_box.is_selected, 1.5, label=f'{name} 항목 선택')
+            items = selectable_items
             selected_count = sum(1 for i in items if i.is_selected())
             results[name] = 'all_selected' if items and selected_count == len(items) else 'partial'
             print(f'[진행] 추가사항 "{name}" 항목 선택 — {selected_count}/{len(items)}개 체크 (전체선택 칸 {len(headers)}개)', flush=True)
+            if results[name] == 'partial':
+                # [2026-11-29] 항목을 다 못 골랐을 때 왜인지 바로 알 수 있게 칸의 비활성 여부와 목록 구역 글자를 남긴다(이미 음영화를 신청한 부동산에서 0/4로 막힌 사례 — 원인 미확인).
+                try:
+                    detail = driver.execute_script("var t=arguments[0];var s=t.closest('section')||t.parentElement;return JSON.stringify({disabled:Array.prototype.map.call(arguments[1],function(c){return !!c.disabled||c.getAttribute('aria-disabled')==='true'}),text:(s?s.innerText:'').replace(/\\s+/g,' ').slice(0,400)});", target_title, items)
+                    print(f'[진단] "{name}" 항목 선택 미완료 상세: {detail}', flush=True)
+                except Exception as diag_error:
+                    print(f'[진단] "{name}" 미완료 상세 읽기 실패: {diag_error}', flush=True)
         except Exception as e:
             results[name] = 'error'
             print(f'[진행] 추가사항 "{name}" 항목 선택 중 오류({type(e).__name__}): {e}', flush=True)
@@ -2420,9 +2601,19 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
         # [2026-11-29] 등기소 안내창이 [다음]을 가리고 있으면 눌러 봐야 안 먹힌다 — 예전엔 "가림막이 5초 안 사라짐"을 두 번 기다리고서야(약 13초) 막연한 실패로 끝났다.
         # 아는 두 안내창은 바로 사유를 밝히고 멈춘다(창은 호출부가 열어 둔다). 어느 쪽도 사람이 뜻을 모르는 채 [예]/[확인]을 자동으로 누르지 않는다.
         for popup_text in _current_popup_texts(driver):
+            if '사전음영화' in popup_text and payload.get('pre_imaging_request'):
+                # [2026-11-29] 영구보존문서 음영화 신청을 접수한다(무료) — 등기부 열람을 결제대상에 담지 않고 여기서 끝난다. 접수 결과는 호출부가 서버에 기록한다.
+                imaging = _request_pre_imaging(driver, phone=str(payload.get('pre_imaging_phone') or ''))
+                if not imaging.get('ok'):
+                    return _fail(imaging.get('message', '음영화 신청에 실패했습니다.'), owner_masked)
+                return {'ok': True, 'address': '', 'unique_no': imaging.get('unique_no', ''), 'owner_masked': owner_masked, 'message': '', 'pre_imaging': imaging, 'view_fee_won': None}
             if '사전음영화' in popup_text:
-                return _fail('등기소가 "사전음영화 신청" 안내를 띄워 멈췄습니다 — 영구보존문서목록의 항목을 선택하면 뜨는 안내로, [확인]이 무엇을 신청하는지(추가 비용·처리 지연 여부)를 확인하지 못해 '
-                             '자동으로 누르지 않았습니다. 열린 등기소 창에서 내용을 보고 직접 진행하거나, 영구보존문서목록을 빼고 다시 신청해주세요.', owner_masked)
+                # [2026-11-29 실제 시험으로 확인한 사실] 영구보존문서(도면·신탁원부 등)는 등기부와 별개의 문서(문서구분 "영구보존문서")라서 등기소의 음영화(스캔) 작업이 끝나야 받을 수 있다 —
+                # 이 안내의 [확인]은 결제가 아니라 별도의 "음영화 신청"(무료 접수) 화면으로 넘어간다. 접수 뒤 "음영화 요청결과" 탭에 [처리중]으로 올라오고 완료예정일시가 정해지며(시험 건은 3일 뒤),
+# 처리완료가 되면 그 탭에서 열람수수료(1,100원)를 결제해 열람한다. 이 흐름의 자동화는 아직 없어 여기서 멈춘다.
+                return _fail('영구보존문서(도면·신탁원부 등)는 등기소의 음영화(스캔) 작업이 끝나야 받을 수 있어 즉시 발급되지 않습니다 — 등기소가 "사전음영화 신청" 안내를 띄워 멈췄습니다. '
+                             '[확인]을 누르면 별도의 음영화 신청(접수는 무료, 완료예정일시가 안내되고 완료 뒤 열람수수료 결제)으로 넘어갑니다. 자동 신청은 아직 지원하지 않습니다. '
+                             '지금 바로 받으려면 영구보존문서목록을 빼고 다시 신청하고, 영구보존문서가 필요하면 열린 등기소 창에서 직접 음영화 신청을 진행해주세요.', owner_masked)
             if '선택되지 않았습니다' in popup_text:
                 return _fail(f'등기소가 "{popup_text[:60]}" 안내를 띄워 멈췄습니다 — 고른 목록의 항목이 선택되지 않은 상태입니다. 열린 등기소 창에서 항목을 선택해 진행해주세요.', owner_masked)
         # [2026-11-29] 직원이 고른 매매목록·영구보존문서목록의 구역이 보이면 [다음] 전에 항목을 전부 체크한다(안 하면 등기소가 "그대로 진행하시겠습니까?"로 막는다 — 위 상수 설명 참고).
@@ -2433,6 +2624,12 @@ def _verify_register_target_body(driver, payload, property_category, loc, _fail,
             if pending_lists:
                 selection_results = _select_all_items_of_extra_list_sections(driver, pending_lists)
                 item_selection_done.update(pending_lists)
+                # [2026-11-29] 영구보존문서가 이미 음영화 처리 중이면(등기소가 항목을 비활성으로 둠) 새로 접수할 것도, 선택할 것도 없다 — 음영화 접수 요청이면 "이미 접수됨"으로 끝낸다
+                # (신청번호는 이 화면에 없어 모른다 — 호출부는 새로 기록하지 않는다). 일반 발급이면 그 목록만 빠진 채 계속 진행한다.
+                if payload.get('pre_imaging_request') and selection_results.get('영구보존문서목록') == 'already_imaging':
+                    print('[진행] 영구보존문서가 이미 음영화 처리 중이라 새로 접수하지 않고 종료', flush=True)
+                    return {'ok': True, 'address': '', 'unique_no': '', 'owner_masked': owner_masked, 'message': '',
+                            'pre_imaging': {'ok': True, 'already_in_progress': True}, 'view_fee_won': None}
                 not_done = [n for n, r in selection_results.items() if r in ('partial', 'error', 'section_not_found')]
                 if not_done:
                     return _fail('선택한 추가사항의 항목을 모두 선택하지 못해 결제 전에 중단했습니다: ' + ', '.join(not_done)
@@ -4064,6 +4261,12 @@ def issue_real_estate_register(payload, credentials, options=None):
         result['owner_masked'] = target.get('owner_masked', '')
         if not target.get('ok'):
             result['message'] = target.get('message', '')
+            return result
+        if target.get('pre_imaging'):
+            # [2026-11-29] 영구보존문서 음영화 신청을 접수하고 끝난 경우 — 결제·열람은 없다(완료 뒤 수령은 별도). 호출부가 접수 결과를 서버에 기록한다.
+            result['ok'] = True
+            result['pre_imaging'] = target['pre_imaging']
+            print('[진행] 영구보존문서 음영화 신청만 접수하고 종료(결제 없음)', flush=True)
             return result
         if lookup_only:
             # 여기서 반드시 멈춘다 — [결제] 버튼은 절대 누르지 않는다(옛 find_register_address()가
