@@ -3685,18 +3685,25 @@ def _finish_after_payment_confirm(driver):
     confirm_wait_started_at = time.time()  # [2026-10-20 측정용]
     deadline = time.time() + 15
     confirm_btn = None
+    result_popup_came_first = False
     while time.time() < deadline:
         _dismiss_alert_if_present(driver)  # 다른 폴링 루프와 같은 이유 — 대기 중 alert가 떠도 다음 바퀴에서 걷힌다
         el = _find_visible_or_none(driver, By.CSS_SELECTOR, 'a[id$="_wframe_btn_confirm2"]')  # [2026-10-24] 낡은 참조도 "아직 아님" — 설명은 _find_visible_or_none
         if el is not None:
             confirm_btn = el
             break
+        # [2026-12-03 실제 확인] "결제요청 확인" 팝업 없이 곧바로 "결제결과확인(승인 완료)" 창이 뜨는 경우가 있었다(영구보존문서 수령 결제) — 그때 이 함수는 확인 팝업을 못 찾았다고 실패를 돌려줬다.
+        # 결과 창의 [확인](_btn_cfrm)이 먼저 보이면 확인 팝업 단계는 이미 지나간 것이므로 건너뛰고 아래 결과 창 처리로 넘어간다.
+        if _find_visible_or_none(driver, By.CSS_SELECTOR, 'input[id$="_btn_cfrm"]') is not None:
+            result_popup_came_first = True
+            break
         time.sleep(0.25)  # [2026-10-20 변경 — 속도 개선] 0.5초 → 0.25초(찾는 조건은 그대로)
-    if not confirm_btn:
+    if not confirm_btn and not result_popup_came_first:
         return {'ok': False, 'message': f'결제요청 확인 팝업의 [확인] 버튼을 찾지 못했습니다. | {_diag_snapshot(driver)}'}
     confirm_seen_seconds = time.time() - confirm_wait_started_at
     click_started_at = time.time()
-    _click_with_fallback(driver, confirm_btn)
+    if confirm_btn:
+        _click_with_fallback(driver, confirm_btn)
     # [2026-10-20 측정용 기록] 확인 간격(예전 0.5초 → 0.25초)의 효과와 클릭 자체(등기소 결제 처리)에 걸린 시간을 남긴다
     print(f'[측정] 결제요청 확인 팝업 {confirm_seen_seconds:.2f}초 만에 감지(확인 간격 0.25초, 예전 0.5초) · '
           f'[확인] 클릭 {time.time() - click_started_at:.2f}초(등기소 처리)', flush=True)
@@ -4114,6 +4121,338 @@ def hold_failed_window_open_until_user_closes(driver, max_wait_sec=FAILED_WINDOW
         pass
 
 
+# ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# [2026-12-03 신규 — 사용자 요청 "영구보존문서 수령 자동화"] 음영화(사전 스캔)가 끝난 영구보존문서를 결제·열람해 PDF로 받는다.
+#
+# 흐름(2026-12-03 실제 등기소에서 272628로 손으로 확인한 그대로): 신청결과 확인 > "음영화 요청결과" 탭에서 [처리완료] 줄을 찾고 → [결제] → 결제 화면(1,100원·1건) → 선불전자지급수단 입력 → 실제 [결제] →
+# 결제결과 창 → "미열람·미발급" 목록의 [열람] → [저장](_view_and_save). 받은 PDF는 등기부 2쪽 + 전산도면 변경내역표·간지 + 층별 도면 스캔 이미지(텍스트 없음)였다(15쪽).
+#
+# 돈이 걸린 단계라 안전장치를 겹쳤다: ① 신청번호로 줄을 정확히 고른다(다른 부동산 줄을 결제하지 않는다 — [결제]는 체크된 줄을 전부 결제하므로 대상 줄만 체크하고 나머지는 해제한다)
+# ② 결제 전 총액이 열람수수료(IROS_VIEW_FEE_WON) 한 건과 정확히 같을 때만 진행 ③ 결제 승인이 실패하면 자동으로 다시 누르지 않는다(선불수단 비밀번호 반복 오류 잠김·이중결제 방지).
+# ⚠️ [미검증] 이 흐름 전체를 코드로 자동 실행한 실제 등기소 시험은 아직 없다(손으로 한 확인 + 아래 단계별 모의시험만 있음) — 결제 단계에서 예상 못한 화면이 나오면 멈추고 사유를 돌려준다.
+# ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+_IMAGING_RESULT_TAB_TEXT = '음영화요청결과'
+_PRE_IMAGING_STATUS_DONE = '처리완료'
+
+# 음영화 요청결과 표의 줄들 — 줄마다 체크박스(결제 대상 선택)·상세 버튼·처리상태. 표 id는 화면마다 달라질 수 있어 "행 선택 체크박스"(chk_sel)를 가진 줄만 본다(2026-12-03 실화면 확인: chk_sel_0 …).
+_IMAGING_RESULT_ROWS_JS = r"""
+var root = document.getElementById(arguments[0]);
+function norm(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+function vis(e) { var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+var out = [];
+Array.prototype.slice.call(root.querySelectorAll('input[type="checkbox"][id*="chk_sel"]')).forEach(function (cb) {
+  var tr = cb.closest('tr');
+  if (!tr || !vis(tr)) return;
+  var t = norm(tr.innerText);
+  var st = t.match(/(접수|처리중|처리완료)/);
+  var at = t.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2})/);
+  var detail = Array.prototype.slice.call(tr.querySelectorAll('a, button, input[type="button"]')).filter(function (b) { return norm(b.innerText || b.value) === '상세' && vis(b); })[0] || null;
+  out.push({tr: tr, checkbox: cb, text: t, status: st ? st[1] : '', requested_at: at ? at[1] : '', detail: detail});
+});
+return out;
+"""
+
+
+def _close_iros_notice_windows(driver):
+    """결제 단계에서 등기소가 따로 여는 "시스템 점검·서비스 중단 안내" 같은 새 창을 닫고 본 창으로 돌아온다(2026-12-03 실제로 확인: [결제] 뒤 점검 안내 새 창이 떴다)."""
+    try:
+        handles = list(driver.window_handles)
+        if len(handles) <= 1:
+            return
+        main_handle = handles[0]
+        for h in handles[1:]:
+            try:
+                driver.switch_to.window(h)
+                title = driver.title or ''
+                if '점검' in title or '서비스 중단' in title or '안내' in title:   # 결제 화면은 본 창 안에서 열렸다(2026-12-03) — 알려진 안내창 제목일 때만 닫는다
+                    driver.close()
+            except Exception:
+                pass
+        driver.switch_to.window(main_handle)
+    except Exception:
+        pass
+
+
+def _iros_overlay_busy(driver):
+    """등기소의 "처리 중입니다" 가림막(w2modal)이 떠 있는지 — 떠 있으면 뒤쪽 버튼이 안 눌린다(2026-12-03 느린 날 1~2분씩 떠 있었다)."""
+    try:
+        return int(driver.execute_script("var n=0;document.querySelectorAll('.w2modal').forEach(function(x){var s=getComputedStyle(x);if(s.display!=='none'&&s.visibility!=='hidden'&&x.getBoundingClientRect().width>0)n++;});return n;") or 0) > 0
+    except Exception:
+        return False
+
+
+def _wait_iros_overlay_gone(driver, max_seconds=150):
+    """가림막이 사라질 때까지 기다린다(최대 max_seconds) — 고정 대기가 아니라 가림막 신호를 본다. 못 사라지면 False."""
+    end = time.time() + max_seconds
+    while time.time() < end:
+        if not _iros_overlay_busy(driver):
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _ensure_iros_logged_in_via_home(driver, credentials):
+    """홈 → "부동산 열람·발급" 진입으로 로그인 상태를 만든다 — 로그인이 안 돼 있으면 캡차 로그인 화면이 나와 사람이 입력한다(발급 흐름과 같은 진입 방식).
+    @return (ok: bool, message: str)"""
+    if not _navigate_home(driver):
+        return False, '"보안프로그램 설치" 안내 페이지에서 벗어나지 못했습니다(3회 재시도).'
+    btn = WebDriverWait(driver, 20).until(lambda d: _home_entry_button(d))
+    _click_with_fallback(driver, btn)
+    _wait_until_ready(driver, lambda: _is_captcha_required(driver) or bool(_find_first_visible(driver, [
+        f'#{BASE}_tac_rlrg_appl_tab_tab_smpl_srch_tabHTML', f'#{BASE}_tac_rlrg_appl_tab_tab_loc_srch_tabHTML',
+        f'#{BASE}_tac_rlrg_appl_tab_tab_rd_srch_tabHTML'])), 3.0, label='부동산 열람·발급 진입 화면')
+    _guard_not_stuck_on_security_page(driver)
+    _dismiss_cart_payment_reminder_popup_if_present(driver)
+    if _is_captcha_required(driver):
+        if not _wait_for_human_to_clear_captcha(driver, credentials):
+            return False, '로그인화면 캡차 입력 대기시간을 초과했습니다.'
+    return True, ''
+
+
+def _open_imaging_request_results_tab(driver, attempts=3):
+    """신청결과 확인 > 열람·발급 > "음영화 요청결과" 탭을 연다. 메뉴는 마우스를 올려야 펼쳐지고 "신청결과 확인"은 다시 펼침 그룹이라(2026-12-03 실제 확인) 순서가 정해져 있다:
+    상단 "열람·발급"에 호버 → 그룹 "신청결과 확인"을 눌러 펼침 → 하위 "열람·발급"을 마우스로 클릭 → 탭 클릭. 가림막이 걸려 있으면 사라질 때까지 기다리고, 안 되면 새로고침해 처음부터 다시 한다.
+    @return True/False"""
+    for attempt in range(attempts):
+        try:
+            _wait_iros_overlay_gone(driver, 60)
+            driver.execute_script('window.scrollTo(0,0)')
+            time.sleep(0.4)
+            top = driver.execute_script("""
+var c=Array.prototype.slice.call(document.querySelectorAll('a,button')).filter(function(e){var t=(e.innerText||'').replace(/\\s+/g,' ').trim();var r=e.getBoundingClientRect();return t==='열람·발급'&&r.width>0&&r.y>=0&&r.y<120;});
+return c.length?c[0]:null;""")
+            if top is not None:
+                grp = driver.find_element(By.CSS_SELECTOR, 'a[id$="gen_depth1_0_gen_depth2_0_gen_depth3_6_btn_top_menu3b"]')
+                sub = driver.find_element(By.CSS_SELECTOR, 'a[id$="gen_depth1_0_gen_depth2_0_gen_depth3_6_gen_depth4_0_btn_top_menu4"]')
+                ActionChains(driver).move_to_element(top).pause(1.5).perform()
+                driver.execute_script('arguments[0].click()', grp)
+                time.sleep(1.5)
+                ActionChains(driver).move_to_element(sub).pause(0.6).click().perform()
+                time.sleep(4)
+            tab = None
+            for _ in range(10):
+                tab = driver.execute_script("""
+var root=document.getElementById(arguments[0]); if(!root) return null;
+var c=Array.prototype.slice.call(root.querySelectorAll('a,li,button,span')).filter(function(e){var t=(e.innerText||'').replace(/\\s+/g,'').trim();var r=e.getBoundingClientRect();return t===arguments[1]&&r.width>0&&r.height>0;});
+return c.length?c[0]:null;""".replace('arguments[1]', "'" + _IMAGING_RESULT_TAB_TEXT + "'"), BASE)
+                if tab is not None:
+                    break
+                time.sleep(1.5)
+            if tab is not None:
+                _wait_iros_overlay_gone(driver, 60)
+                _click_with_fallback(driver, tab)
+                return True
+        except Exception as e:
+            print(f'[진행] 음영화 요청결과 탭 열기 {attempt + 1}번째 실패({type(e).__name__}): {e}', flush=True)
+        try:
+            driver.refresh()
+            time.sleep(6)
+        except Exception:
+            pass
+    return False
+
+
+def _read_imaging_result_rows(driver, wait_seconds=60):
+    """음영화 요청결과 표의 줄들을 읽는다 — 목록이 느리게 올라오는 날이 있어(2026-12-03 처음엔 0건으로 보이다 1분 넘어 나타남) 줄이 보일 때까지 기다린다. 끝내 없으면 빈 목록."""
+    end = time.time() + wait_seconds
+    rows = []
+    while time.time() < end:
+        _wait_iros_overlay_gone(driver, 30)
+        try:
+            rows = driver.execute_script(_IMAGING_RESULT_ROWS_JS, BASE) or []
+        except Exception:
+            rows = []
+        if rows:
+            return rows
+        time.sleep(2.0)
+    return []
+
+
+def _read_request_no_of_imaging_row(driver, row):
+    """줄의 [상세]를 열어 신청번호를 읽고 상세창을 닫는다(아무것도 바꾸지 않는다). 상세창은 제목이 먼저 뜨고 값이 조금 뒤에 채워진다(_read_pre_imaging_request_detail 주석 참고).
+    @return 신청번호 문자열 또는 ''"""
+    if row.get('detail') is None:
+        return ''
+    _click_with_fallback(driver, row['detail'])
+    detail = _wait_for_popup_containing(driver, '음영화 신청내역', 8)
+    request_no = ''
+    if detail:
+        end = time.time() + 8
+        while time.time() < end:
+            m_no = re.search(r'신청번호\s*(\d{4}-\d+)', detail)
+            if m_no:
+                request_no = m_no.group(1)
+                break
+            time.sleep(0.25)
+            detail = next((x for x in _current_popup_texts(driver) if '음영화 신청내역' in x), detail)
+        _click_popup_button_by_text(driver, '음영화 신청내역', '창닫기')
+        time.sleep(0.5)
+    return request_no
+
+
+def _select_only_imaging_row(driver, target_index):
+    """[결제]는 체크된 줄을 전부 결제하므로, 대상 줄만 체크하고 나머지는 해제한다(머리글 전체선택 포함). 체크 상태를 다시 읽어 확인한다.
+    @return (ok: bool, checked_count: int)"""
+    count = len(driver.execute_script(_IMAGING_RESULT_ROWS_JS, BASE) or [])
+    for i in range(count):
+        current = driver.execute_script(_IMAGING_RESULT_ROWS_JS, BASE) or []   # 체크를 바꾸면 표가 다시 그려질 수 있어 줄마다 다시 읽는다
+        if i >= len(current):
+            break
+        box = current[i]['checkbox']
+        want = (i == target_index)
+        if bool(box.is_selected()) != want:
+            _click_checkbox_via_label_or_box(driver, box)
+            _wait_until_ready(driver, lambda b=box, w=want: bool(b.is_selected()) == w, 2.0, label='음영화 줄 체크 상태', report_timeout=False)
+    rows = driver.execute_script(_IMAGING_RESULT_ROWS_JS, BASE) or []
+    states = [bool(r['checkbox'].is_selected()) for r in rows]
+    return (len(states) > target_index and states[target_index] and sum(states) == 1), sum(states)
+
+
+def _read_imaging_total(driver):
+    """음영화 요청결과 표 아래 합계("총 1통 1,100원")에서 (통수, 원)을 읽는다. 못 읽으면 (None, None)."""
+    try:
+        text = driver.execute_script("var r=document.getElementById(arguments[0]); return r ? r.innerText : '';", BASE) or ''
+    except Exception:
+        return None, None
+    m_total = re.search(r'총\s*([0-9,]+)\s*통\s*([0-9,]+)\s*원', text)
+    if not m_total:
+        return None, None
+    return int(m_total.group(1).replace(',', '')), int(m_total.group(2).replace(',', ''))
+
+
+def _wait_for_payment_result_or_failure(driver, timeout=150):
+    """실제 [결제]를 누른 뒤의 결과를 기다린다. 등기소는 두 모양으로 답한다(2026-12-03 실제 확인): ① "결제요청 확인" 팝업([확인]을 눌러야 함) → 그다음 "결제결과확인" 창 ② 바로 "결제결과확인(승인완료)" 창.
+    그리고 실패하면 "결제실패확인 … 승인이 실패하였습니다" 창이 뜬다 — 이 경우 다시 누르지 않고 사유를 돌려준다.
+    @return {'state': 'confirm'|'result'|'failed'|'timeout', ...}"""
+    end = time.time() + timeout
+    while time.time() < end:
+        _dismiss_alert_if_present(driver)
+        for text in _current_popup_texts(driver):
+            if '승인이 실패' in text or '결제실패' in text:
+                return {'state': 'failed', 'message': text[:200]}
+        if _find_visible_or_none(driver, By.CSS_SELECTOR, 'a[id$="_wframe_btn_confirm2"]') is not None:
+            return {'state': 'confirm'}
+        if _find_visible_or_none(driver, By.CSS_SELECTOR, 'input[id$="_btn_cfrm"]') is not None:
+            return {'state': 'result'}
+        time.sleep(0.5)
+    return {'state': 'timeout'}
+
+
+def _receive_permanent_archive(driver, payload, credentials, download_dir, spec):
+    """로그인된(또는 로그인할) 등기소 창에서 영구보존문서 한 건을 결제·열람·저장한다. 위 큰 주석의 안전장치를 따른다.
+    @param spec {'request_no': '2026-0254879'} — 음영화 접수 때 받은 신청번호(상세창에서 읽어 줄을 정확히 고른다)
+    @return {'ok': bool, 'file_path': str, 'message': str, 'not_ready': bool, 'paid': bool}"""
+    request_no = str(spec.get('request_no') or '').strip()
+    out = {'ok': False, 'file_path': '', 'message': '', 'not_ready': False, 'paid': False}
+    if not request_no:
+        out['message'] = '음영화 신청번호가 없어 수령할 줄을 정할 수 없습니다.'
+        return out
+
+    ok, message = _ensure_iros_logged_in_via_home(driver, credentials)
+    if not ok:
+        out['message'] = message
+        return out
+    if not _open_imaging_request_results_tab(driver):
+        out['message'] = '"음영화 요청결과" 탭을 열지 못했습니다(등기소가 응답하지 않았거나 메뉴 구조가 바뀜).'
+        return out
+
+    rows = _read_imaging_result_rows(driver)
+    if not rows:
+        out['message'] = '음영화 요청결과에 신청이 하나도 보이지 않습니다(1개월이 지났거나 취소됐을 수 있음 — 등기소에서 직접 확인).'
+        return out
+    target_index = None
+    status_of_target = ''
+    for i in range(len(rows)):
+        current = driver.execute_script(_IMAGING_RESULT_ROWS_JS, BASE) or []   # 상세창을 열고 닫으면 줄 참조가 낡을 수 있어 줄마다 다시 읽는다
+        if i >= len(current):
+            break
+        row = current[i]
+        if row['status'] not in ('접수', '처리중', _PRE_IMAGING_STATUS_DONE):
+            continue
+        if _read_request_no_of_imaging_row(driver, row) == request_no:
+            target_index = i
+            status_of_target = row['status']
+            break
+    if target_index is None:
+        out['message'] = f'신청번호 {request_no} 줄을 음영화 요청결과에서 찾지 못했습니다(취소됐거나 1개월이 지났을 수 있음).'
+        return out
+    if status_of_target != _PRE_IMAGING_STATUS_DONE:
+        out['not_ready'] = True
+        out['message'] = f'아직 음영화가 끝나지 않았습니다(처리상태 {status_of_target}) — 결제하지 않았습니다.'
+        return out
+
+    only_ok, checked = _select_only_imaging_row(driver, target_index)
+    if not only_ok:
+        out['message'] = f'대상 줄만 체크하지 못했습니다(체크된 줄 {checked}개) — 다른 줄이 함께 결제되지 않도록 결제하지 않고 멈춥니다.'
+        return out
+    pieces, won = _read_imaging_total(driver)
+    if pieces != 1 or won != IROS_VIEW_FEE_WON:
+        out['message'] = f'결제 전 합계가 기준과 다릅니다(통수={pieces}, 금액={won}원, 기준 1통·{IROS_VIEW_FEE_WON:,}원) — 결제하지 않고 멈춥니다.'
+        return out
+
+    print(f'[진행] 영구보존문서 수령 — 신청번호 {request_no} 줄만 체크, 합계 1통 {IROS_VIEW_FEE_WON:,}원 확인 → [결제]', flush=True)
+    _click_with_fallback(driver, driver.find_element(By.CSS_SELECTOR, 'a[id$="wfm_content_btn_bpay"]'))
+    on_payment_screen = False
+    end = time.time() + 120
+    while time.time() < end:
+        _close_iros_notice_windows(driver)
+        routed = _route_after_payment_click(driver, credentials, wait_seconds=5)
+        if routed == 'payment-prep':
+            on_payment_screen = True
+            break
+        if routed == 'duplicate-handled':
+            out['message'] = '등기소가 이미 결제된 건이라고 안내해 중복결제 화면으로 넘어갔습니다 — 미열람·미발급에서 확인하세요.'
+            return out
+        time.sleep(1.0)
+    if not on_payment_screen:
+        out['message'] = f'결제 화면에 도달하지 못했습니다. | {_diag_snapshot(driver)}'
+        return out
+    screen_text = driver.execute_script("var r=document.getElementById(arguments[0]); return r ? r.innerText : '';", BASE) or ''
+    flat = re.sub(r'\s+', ' ', screen_text)
+    if f'결제요청금액 {IROS_VIEW_FEE_WON:,} 원' not in flat or '결제요청건수 1 건' not in flat:
+        out['message'] = f'결제 화면의 금액·건수가 기준과 다릅니다(기준 {IROS_VIEW_FEE_WON:,}원·1건) — 결제하지 않고 멈춥니다. | {_diag_snapshot(driver)}'
+        return out
+    prep = _prepare_payment_screen(driver, credentials)
+    if not prep.get('ready'):
+        out['message'] = f'{prep.get("message", "결제 준비를 마치지 못했습니다.")} | {_diag_snapshot(driver)}'
+        return out
+
+    pay_btn = driver.find_element(By.ID, f'{BASE}_btn_bpay')
+    try:
+        pay_btn.click()   # 진짜 마우스 이벤트(issue_real_estate_register의 실제 결제 클릭과 같은 이유)
+    except Exception:
+        _click_with_fallback(driver, pay_btn)
+    outcome = _wait_for_payment_result_or_failure(driver)
+    if outcome['state'] == 'failed':
+        # 승인 실패는 자동으로 다시 누르지 않는다 — 원인(잔액·계정·등기소 지연)을 사람이 확인해야 한다(2026-12-03 실제로 등기소 지연 중 한 번 실패했고 청구는 없었다).
+        out['message'] = f'결제 승인이 실패했습니다("{outcome.get("message", "")}") — 자동으로 다시 시도하지 않습니다. 등기소 결제내역에서 청구 여부를 확인하세요.'
+        return out
+    if outcome['state'] == 'timeout':
+        out['message'] = f'결제 결과 창이 150초 안에 뜨지 않았습니다 — 결제 여부를 등기소 결제내역에서 확인하세요(중복 결제를 막으려고 다시 누르지 않았습니다). | {_diag_snapshot(driver)}'
+        return out
+    if outcome['state'] == 'confirm':
+        finish = _finish_after_payment_confirm(driver)
+        if not finish.get('ok'):
+            out['message'] = finish.get('message', '결제 마무리에 실패했습니다.')
+            return out
+    else:   # 'result' — 결제결과 창이 바로 떴다: [확인]으로 닫으면 미열람·미발급 목록으로 간다
+        result_confirm_btn = _find_visible_or_none(driver, By.CSS_SELECTOR, 'input[id$="_btn_cfrm"]')
+        if result_confirm_btn is not None:
+            _click_with_fallback(driver, result_confirm_btn)
+    out['paid'] = True
+    print('[진행] 영구보존문서 결제 승인 완료 — 미열람·미발급 목록에서 열람합니다', flush=True)
+
+    save_result = _view_and_save(driver, payload, download_dir)
+    if not save_result.get('ok'):
+        out['message'] = f'결제는 완료됐지만 열람·저장에 실패했습니다(미열람·미발급에 남아 있음 — 다시 수령하면 추가 결제 없이 이어서 받을 수 있게 하려면 등기소에서 직접 열람하세요): {save_result.get("message", "")}'
+        return out
+    out['ok'] = True
+    out['file_path'] = save_result.get('file_path', '')
+    return out
+
+
+
 def issue_real_estate_register(payload, credentials, options=None):
     """
     [2026-09-07 신규] 등기부등본을 로그인부터 결제·열람·다운로드까지 전체 발급한다.
@@ -4255,6 +4594,16 @@ def issue_real_estate_register(payload, credentials, options=None):
                 'screenWidth': 1920, 'screenHeight': 1080,
             })
 
+        if options.get('receive_permanent_archive'):
+            # [2026-12-03] 영구보존문서 수령 — 등기부 검색·결제대상 담기 흐름이 아니라 "음영화 요청결과"에서 시작하는 별도 흐름이다(_receive_permanent_archive 설명 참고).
+            # 창 보관·실패 시 창 유지·NAS 이동은 아래 finally와 호출부(local_helper/main.py)가 그대로 맡는다.
+            received = _receive_permanent_archive(driver, payload, credentials, download_dir, options['receive_permanent_archive'])
+            result['ok'] = bool(received.get('ok'))
+            result['file_path'] = received.get('file_path', '')
+            result['message'] = received.get('message', '')
+            result['not_ready'] = bool(received.get('not_ready'))
+            result['paid'] = bool(received.get('paid'))
+            return result
         target = verify_register_target(driver, payload, credentials)
         result['address'] = target.get('address', '')
         result['unique_no'] = target.get('unique_no', '')
@@ -4425,7 +4774,7 @@ def issue_real_estate_register(payload, credentials, options=None):
         # [2026-10-14 변경] 예전엔 'headless'(몰래 작동)일 때 이 알림을 건너뛰었다. 그런데 그 상태에서도
         # 창은 보였고, 캡차 등에서 멈춘 담당자가 이유를 읽을 방법이 없어 1시간 넘게 방치된 사례(10/13)가 있어
         # 조건에서 뺐다 — 실패하면 항상 사유를 보여준다.
-        if not result['ok'] and not result.get('user_cancelled'):
+        if not result['ok'] and not result.get('user_cancelled') and not result.get('not_ready'):   # [2026-12-03] 아직 음영화 중(수령 시기 아님)은 실패가 아니라 알림창·창 유지가 필요 없다
             _alert_failure_and_keep_window_open(driver, result['message'])
             close_when_done = False
             # [2026-11-29] 이 함수가 끝나면 프로세스(와 크롬)도 곧 끝나므로, 호출부가 실패를 보고한 뒤 hold_failed_window_open_until_user_closes()로 창을 붙들 수 있게 드라이버를 넘긴다.
