@@ -4342,9 +4342,10 @@ def _wait_for_payment_result_or_failure(driver, timeout=150):
 def _receive_permanent_archive(driver, payload, credentials, download_dir, spec):
     """로그인된(또는 로그인할) 등기소 창에서 영구보존문서 한 건을 결제·열람·저장한다. 위 큰 주석의 안전장치를 따른다.
     @param spec {'request_no': '2026-0254879'} — 음영화 접수 때 받은 신청번호(상세창에서 읽어 줄을 정확히 고른다)
-    @return {'ok': bool, 'file_path': str, 'message': str, 'not_ready': bool, 'paid': bool}"""
+        'stop_before_payment': True면(시험용) 줄 고르기·체크·합계 가드·결제 화면 금액 가드까지 하고, 결제수단 입력과 실제 결제는 하지 않고 멈춘다 — 돈이 안 드는 실등기소 점검용.
+    @return {'ok': bool, 'file_path': str, 'message': str, 'not_ready': bool, 'paid': bool, 'stopped_before_payment': bool}"""
     request_no = str(spec.get('request_no') or '').strip()
-    out = {'ok': False, 'file_path': '', 'message': '', 'not_ready': False, 'paid': False}
+    out = {'ok': False, 'file_path': '', 'message': '', 'not_ready': False, 'paid': False, 'stopped_before_payment': False}
     if not request_no:
         out['message'] = '음영화 신청번호가 없어 수령할 줄을 정할 수 없습니다.'
         return out
@@ -4359,7 +4360,14 @@ def _receive_permanent_archive(driver, payload, credentials, download_dir, spec)
 
     rows = _read_imaging_result_rows(driver)
     if not rows:
-        out['message'] = '음영화 요청결과에 신청이 하나도 보이지 않습니다(1개월이 지났거나 취소됐을 수 있음 — 등기소에서 직접 확인).'
+        # 화면이 "전체 0건"이라고 답한 건지(목록이 정말 비어 있음 — 결제를 마친 건은 이 목록에서 사라지는 것으로 보임, 2026-12-03 실측) 표를 못 읽은 건지 구분하려고 화면의 건수 글자를 함께 남긴다
+        try:
+            page_text = driver.execute_script("var r=document.getElementById(arguments[0]); return r ? r.innerText : '';", BASE) or ''
+        except Exception:
+            page_text = ''
+        count_match = re.search(r'전체\s*([0-9]+)\s*건', page_text)
+        out['message'] = ('음영화 요청결과에 신청이 하나도 보이지 않습니다(화면 표시: ' + (f'전체 {count_match.group(1)}건' if count_match else '건수 글자를 못 읽음')
+                          + ') — 이미 결제를 마쳤거나 1개월이 지났거나 취소됐을 수 있습니다. 등기소 [미열람·미발급]과 결제내역에서 직접 확인하세요.')
         return out
     target_index = None
     status_of_target = ''
@@ -4412,6 +4420,11 @@ def _receive_permanent_archive(driver, payload, credentials, download_dir, spec)
     flat = re.sub(r'\s+', ' ', screen_text)
     if f'결제요청금액 {IROS_VIEW_FEE_WON:,} 원' not in flat or '결제요청건수 1 건' not in flat:
         out['message'] = f'결제 화면의 금액·건수가 기준과 다릅니다(기준 {IROS_VIEW_FEE_WON:,}원·1건) — 결제하지 않고 멈춥니다. | {_diag_snapshot(driver)}'
+        return out
+    if spec.get('stop_before_payment'):
+        out['ok'] = True
+        out['stopped_before_payment'] = True
+        out['message'] = '결제 화면 금액 확인까지 하고 결제수단 입력·실제 결제는 하지 않고 멈췄습니다(stop_before_payment).'
         return out
     prep = _prepare_payment_screen(driver, credentials)
     if not prep.get('ready'):
@@ -4603,6 +4616,7 @@ def issue_real_estate_register(payload, credentials, options=None):
             result['message'] = received.get('message', '')
             result['not_ready'] = bool(received.get('not_ready'))
             result['paid'] = bool(received.get('paid'))
+            result['stopped_before_payment'] = bool(received.get('stopped_before_payment'))
             return result
         target = verify_register_target(driver, payload, credentials)
         result['address'] = target.get('address', '')
