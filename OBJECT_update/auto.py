@@ -20,6 +20,7 @@ from util.property_utils import 삭제대상_후보_조회, 로그저장, 거래
 from workers.obang_worker import ObangAutomationWorker, OBANG_SERVICE_TOKEN   # 토큰은 담당자 알림 API(sendautoupdatealarm)에도 같은 값을 쓴다
 from workers.carrot_worker import CarrotAutomationWorker
 from workers.obs_worker import ObsAutomationWorker
+from workers.cafe_worker import OsaninCafeAutomationWorker
 
 # 🎯 [2026-09-06 통합] 당근 업데이트 사이클 직후 자동 검증(verify_carrot_registration.py)을
 # 연결한다. import 자체가 실패해도(예: 파일 누락, selenium 버전 불일치) 오방/당근 업데이트라는
@@ -839,6 +840,7 @@ def run_platform_workers(obangData, target_mode, user_settings, progress_callbac
         'complete': 0, 'restart': 0, 'update': 0, 'end': 0, 'skip': 0, 'error': 0,
         '작업모드': 작업모드_표시,
         '오방_요약': "선택 안 함(스킵됨)", '당근_요약': "선택 안 함(스킵됨)", '오부사_요약': "선택 안 함(스킵됨)",
+        '오산인카페_요약': "선택 안 함(스킵됨)",
         # [2026-11-08] 사람이 직접 고쳐야 하는 매물 — 각 워커의 조치필요_목록을 모은 것(무인 실행이 실행 뒤 담당자 알림으로 보낸다).
         # 구분 '거래완료삭제'가 하나라도 있으면 그날 거래완료·삭제 처리가 덜 끝난 것이다. '오부사_예외'는 오부사 워커가 예외로 중단된 경우.
         '조치필요목록': [], '오부사_예외': False,
@@ -1008,6 +1010,30 @@ def run_platform_workers(obangData, target_mode, user_settings, progress_callbac
                 print(f"[❌ 오부사 실행 오류]\n{traceback.format_exc()}")
         else:
             progress_callback('obs', 0, 100, "⏭️ 오부사 스킵됨", 'determinate')
+
+        # [2026-12-04 신규 — 사용자 요청 "자동 업데이트에 카페 글 삭제도"] 오산인 카페 글 삭제: 거래완료·삭제된 매물의 카페 글을 지운다
+        # (cafe_worker.py 머리말 참고). 오부사와 같은 이유로 이 블록만 예외를 삼켜 요약에 남긴다 — 카페 문제가 이미 끝난 오방·당근·오부사
+        # 결과를 날리면 안 되고, 순서상 맨 마지막이다. 꺼짐은 'cafe'=='N'(pr_config auto_update)일 때만이다(값이 없으면 켜짐).
+        if user_settings.get('cafe'):
+            try:
+                cafe_worker = OsaninCafeAutomationWorker(
+                    driver, obangData, target_mode,
+                    progress_callback=lambda c, t, txt, mode='determinate': progress_callback('cafe', c, t, txt, mode),
+                    unattended=unattended
+                )
+                f_del, f_gone, f_hold, f_err = cafe_worker.run()
+                # 삭제:N = 이번에 실제로 지운 글 수, 이미없음 = 이미 지워져 있어 이력만 맞춘 글, 보류 = 이번에 시도 못 한 글(네이버 로그인 필요·한 번에 지울 수 상한).
+                # 오방·당근·오부사와 달리 "총 N건"이 없다 — 대상이 매물이 아니라 글이고, 처리할 글이 없는 날이 대부분이라 0건이 정상이다.
+                counts['오산인카페_요약'] = (f"삭제:{f_del} 이미없음:{f_gone} 보류:{f_hold} 실패:{f_err}"
+                                          + (f" ({cafe_worker.보류_사유})" if cafe_worker.보류_사유 else ""))
+                counts['error'] += f_err
+                progress_callback('cafe', 100, 100, f"✅ 오산인 카페 글 삭제 완료 V \n{counts['오산인카페_요약']}", 'determinate')
+            except Exception:
+                counts['error'] += 1
+                counts['오산인카페_요약'] = "❌ 실행 오류 — 로그 확인 필요(오방·당근·오부사 결과에는 영향 없음)"
+                print(f"[❌ 오산인 카페 글 삭제 오류]\n{traceback.format_exc()}")
+        else:
+            progress_callback('cafe', 0, 100, "⏭️ 오산인 카페 글 삭제 스킵됨", 'determinate')
     finally:
         # 워커 도중 예외가 나도(예: 로그인 세션 만료) 크롬 프로세스가 좀비로 남지 않도록 항상 종료한다.
         # 무인 모드는 사람이 지켜보지 않으므로 이 보장이 특히 중요하다.
@@ -1264,6 +1290,9 @@ def load_unattended_settings():
         # [2026-10-03 신규] 오부사는 필수 항목(required)이 아니다 — 환경설정 카드에 이 값이 아직 없으면
         # "꺼짐"으로 본다(없다고 기존 오방/당근 무인 실행까지 멈추면 안 된다).
         'obs': rows.get('obs') == 'Y',
+        # [2026-12-04 신규] 오산인 카페 글 삭제 — 오방·당근과 달리 값이 없으면 "켜짐"이다(끄려면 'N'). 로그인 세션이 없으면 아무것도 지우지 않고
+        # 보류로 끝나서 켜져 있어도 안전하고, 별도 설정 카드(PHP)를 만들지 않고도 바로 반영되게 하려는 선택이다.
+        'cafe': rows.get('cafe') != 'N',
         'before_day': int(rows['before_day']),
         'mode': rows['run_mode'],
     }
@@ -1343,7 +1372,7 @@ def run_unattended(log_path):
         # 당근_요약, run_platform_workers가 만들어둔 것)을 항상 같이 남긴다(선택 안 한 플랫폼도
         # "선택 안 함(스킵됨)"으로 명시돼 있어 결과가 비어있는 이유를 따로 물을 필요가 없다).
         # 작업모드(전체/업데이트만/거래완료만)도 같이 남겨 어떤 범위로 실행됐는지 바로 알 수 있게 한다.
-        summary = f"[모드: {counts.get('작업모드', '?')}] 🟠오방 — {counts.get('오방_요약')} | 🥕당근 — {counts.get('당근_요약')} | 🟦오부사 — {counts.get('오부사_요약')}"
+        summary = f"[모드: {counts.get('작업모드', '?')}] 🟠오방 — {counts.get('오방_요약')} | 🥕당근 — {counts.get('당근_요약')} | 🟦오부사 — {counts.get('오부사_요약')} | 📝오산인카페 — {counts.get('오산인카페_요약')}"
         log(f"✅ 무인 업데이트 사이클 완료 — {summary}")
         write_run_log('success', summary)
 
