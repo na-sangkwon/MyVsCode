@@ -190,10 +190,23 @@ class CarrotAutomationWorker:
 
     # 예외를 사람이 읽을 한 줄로 줄인다 — selenium 예외 문자열은 "Message: \nStacktrace: ..." 형태라 그대로 쓰면 길고,
     # TimeoutException처럼 메시지가 비어 있는 경우도 많아 예외 종류 이름을 항상 앞에 붙인다(종류만으로도 "시간 초과"임을 알 수 있다).
+    # [2026-12-04 수정 — 사용자 지적 "오류 원문을 자르는 건 눈가림"] 이 문구는 직원이 보는 연장 결과·관리이력에 사유로 실린다. 알려진 종류는
+    # 원인을 말해 주는 문장으로 바꾼다(원문 전체는 호출부가 진단 로그에 이미 print한다 — 이력에는 원인, 로그에는 원문).
+    # 모르는 종류는 정보를 잃지 않도록 예전처럼 "종류: 본문"을 그대로 둔다(길이를 자르지 않음).
     @staticmethod
     def _예외_요약(오류):
+        종류 = type(오류).__name__
         본문 = str(오류).split('Stacktrace')[0].replace('Message:', '').strip()
-        return f"{type(오류).__name__}: {본문}" if 본문 else type(오류).__name__
+        if 종류 == 'ElementClickInterceptedException':
+            # 실측(2026-12-04): 화면 오른쪽 아래에 고정된 "서비스 문의" 위젯(div.fixed.bottom-[48px].right-[48px])이 폭 좁은 작업 창에서 [수정] 버튼을 덮었다
+            return "누르려는 버튼 위를 다른 화면 요소(주로 우측 하단 '서비스 문의' 위젯)가 덮고 있어 클릭되지 않음"
+        if 종류 == 'TimeoutException':
+            return "기다리던 화면 요소가 제한 시간 안에 나타나지 않음"
+        if 종류 == 'NoSuchElementException':
+            return "화면에서 누를/읽을 항목을 찾지 못함(당근 화면 구조가 달라졌거나 아직 안 그려짐)"
+        if 종류 == 'StaleElementReferenceException':
+            return "화면이 다시 그려져 잡아둔 항목이 사라짐"
+        return f"{종류}: {본문}" if 본문 else 종류
 
     # 수정 폼의 "관리비에 포함" 중 '기타'가 체크돼 있는데 항목명 칸이 비어 있으면 체크를 푼다 → 풀었으면 True.
     # [왜] 당근은 이 상태로는 "기타 관리비 항목명은 필수 항목입니다" 오류로 저장을 막는다(매물 3639847 — 우리 자동화가 손대기 전 평소 크롬에서도
@@ -911,6 +924,23 @@ class CarrotAutomationWorker:
     # =================================================================
     # 🛠️ [정상 구조 안착] 사장님 특명 반영 가격 수정 및 상태 반전 제어 엔진
     # =================================================================
+    # [2026-12-04 신규 — 사용자 승낙 "클릭 막힘 원인 확인 → 클릭 해결 → 사유 정리", 연장 8건 중 3건이 [수정] 버튼 클릭 막힘으로 실패]
+    # 당근 화면 우하단에는 "서비스 문의" 위젯(div.fixed.bottom-[48px].right-[48px], 말풍선 포함 약 253×119px)이 항상 떠 있고, 폭이 좁은 작업 창에서는
+    # 목록 오른쪽의 [수정] 버튼이 그 아래에 놓여 일반 click()이 ElementClickInterceptedException으로 죽는다.
+    # 1순위: 버튼을 화면 가운데로 스크롤해 위젯 영역(맨 아래)에서 벗어나게 한 뒤 누른다(위젯을 건드리지 않음).
+    # 2순위(그래도 가려질 때만): 우리 작업과 무관한 문의 위젯만 이 세션의 화면에서 숨기고 다시 누른다 — 당근 서버·계정 데이터는 건드리지 않는다.
+    # 시간 대기로 넘기지 않는 이유: 위젯은 사라지지 않고 계속 떠 있어 기다려도 해결되지 않는다.
+    def 가림_회피_클릭(self, 요소):
+        from selenium.common.exceptions import ElementClickInterceptedException
+        self.브라우저.execute_script("arguments[0].scrollIntoView({block:'center', inline:'center'});", 요소)
+        try:
+            요소.click()
+        except ElementClickInterceptedException:
+            print("   [🔎 가림 회피] 스크롤 후에도 다른 요소가 버튼을 덮고 있어 우측 하단 문의 위젯을 숨기고 다시 누릅니다.")
+            self.브라우저.execute_script(
+                "document.querySelectorAll('div[class*=\"bottom-[48px]\"][class*=\"right-[48px]\"]').forEach(function (e) { e.style.display = 'none'; });")
+            요소.click()
+
     def 수정방식_업데이트_실행(self, 매물_행_객체, 당근매물번호):
         """ [수정] 버튼 진입 후 DB 스펙에 맞춘 항목 동기화 처리 및 메인 복귀 후 상태 반전 마킹 최종 완수 """
         try:
@@ -918,7 +948,7 @@ class CarrotAutomationWorker:
             print(f"   [🔎 디버그 - {당근매물번호}] 1단계: 수정 버튼 클릭 및 수정 페이지 진입 시도...")
             self.단계_알림(당근매물번호, "1단계: 수정 폼 진입 중")
             수정_버튼 = 매물_행_객체.find_element(By.XPATH, ".//button[text()='수정']")
-            수정_버튼.click()
+            self.가림_회피_클릭(수정_버튼)   # 우측 하단 문의 위젯이 버튼을 덮는 경우가 있어 일반 click() 대신 사용
             time.sleep(2.5) # 양식 폼 렌더링 안정화 대기 마진
 
             # 가격은 이 함수가 호출되는 한 항상 필수 동기화 대상이라, 다른 동기화 항목과 달리
