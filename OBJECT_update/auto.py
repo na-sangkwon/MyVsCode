@@ -1027,7 +1027,9 @@ def run_platform_workers(obangData, target_mode, user_settings, progress_callbac
                 counts['오산인카페_요약'] = (f"삭제:{f_del} 이미없음:{f_gone} 보류:{f_hold} 실패:{f_err}"
                                           + (f" ({cafe_worker.보류_사유})" if cafe_worker.보류_사유 else ""))
                 counts['error'] += f_err
-                progress_callback('cafe', 100, 100, f"✅ 오산인 카페 글 삭제 완료 V \n{counts['오산인카페_요약']}", 'determinate')
+                # 실패·보류가 있는데도 "완료 V"로만 보이면 아무 문제 없는 것처럼 읽힌다(12/05~12/09 실제로 그랬다) — 못 지운 글이 있으면 그렇게 표시한다.
+                카페_머리말 = "⚠️ 오산인 카페 글 삭제 마침 (못 지운 글 있음)" if (f_err or f_hold) else "✅ 오산인 카페 글 삭제 완료 V"
+                progress_callback('cafe', 100, 100, f"{카페_머리말} \n{counts['오산인카페_요약']}", 'determinate')
             except Exception:
                 counts['error'] += 1
                 counts['오산인카페_요약'] = "❌ 실행 오류 — 로그 확인 필요(오방·당근·오부사 결과에는 영향 없음)"

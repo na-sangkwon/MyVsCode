@@ -850,7 +850,42 @@ class ObangAutomationWorker:
         # (네트워크 문제, 서비스 토큰 불일치 등) 크롬을 띄우고 폼까지 조작한 뒤에야 실패를 알게 되는
         # 것보다, 여기서 바로 예외로 알리는 편이 원인 파악이 빠르다.
         오방_아이디, 오방_비밀번호 = _오방_공용계정_조회()
-        self.driver.get('https://osanbang.com/adminlogin/index')
+        self.driver.get(self._오방_로그인주소)
+        self._로그인폼_입력_및_제출(오방_아이디, 오방_비밀번호)
+        if self._사이드바_매물메뉴_열기():
+            return
+        # [2026-12-10 신규] 저장된 로그인이 풀린 날 로그인 화면이 남은 채 멈추는 문제(9/27·9/29·12/10 새벽 실행 실패, 사람이 다시 실행하면 정상) —
+        # 로그인 화면이 아직 떠 있다면 사람이 "다시 실행"하는 것과 같은 효과를 이 실행 안에서 한 번 더 시도한다. 원인(입력 거부인지, 입력 자체가
+        # 안 된 것인지)은 아직 확정하지 못했으므로, 재시도로도 실패하면 그때 화면의 문구를 오류 메시지에 담아 로그(traceback)로 원인을 확인할 수 있게 한다.
+        if self._로그인폼이_남아있는가():
+            print("🔁 로그인 화면이 남아 있어 로그인을 한 번 더 시도합니다.")
+            time.sleep(3)
+            self.driver.get(self._오방_로그인주소)
+            self._로그인폼_입력_및_제출(오방_아이디, 오방_비밀번호)
+            if self._사이드바_매물메뉴_열기():
+                print("✅ 로그인 재시도로 진행됐습니다.")
+                return
+        raise TimeoutException(f"오방 로그인 뒤 사이드바 '매물' 메뉴가 나타나지 않음 — 현재 화면: {self._현재화면_요약()}")
+
+    _오방_로그인주소 = 'https://osanbang.com/adminlogin/index'
+
+    def _로그인폼이_남아있는가(self):
+        # implicitly_wait(10)이 걸려 있어 "없음"을 확인하는 데 10초가 걸리므로 잠깐 0으로 낮춰 즉시 판정한다.
+        self.driver.implicitly_wait(0)
+        try:
+            return len(self.driver.find_elements(By.XPATH, '//*[@id="login_form"]')) > 0
+        finally:
+            self.driver.implicitly_wait(10)
+
+    def _현재화면_요약(self):
+        """실패 원인을 로그에서 바로 읽기 위해 주소와 화면 글자(앞 300자)를 한 줄로 만든다. 계정·비밀번호 값은 읽지 않는다(글자만 읽음)."""
+        try:
+            글자 = re.sub(r'\s+', ' ', self.driver.find_element(By.TAG_NAME, 'body').text or '').strip()[:300]
+            return f"주소={self.driver.current_url} / 화면글자={글자!r}"
+        except Exception as 오류:
+            return f"화면 요약 실패({type(오류).__name__})"
+
+    def _로그인폼_입력_및_제출(self, 오방_아이디, 오방_비밀번호):
         try:
             아이디입력창 = WebDriverWait(self.driver, 5).until(
                 EC.element_to_be_clickable((By.XPATH, '//*[@id="login_form"]/div[1]/div/input'))
@@ -888,7 +923,9 @@ class ObangAutomationWorker:
         except TimeoutException:
             print("🔑 로그인창이 없습니다.")
             # self.driver.find_element(By.CSS_SELECTOR, '사이드바매물버튼좌표').click() #사이드바 매물 클릭
-            
+
+    def _사이드바_매물메뉴_열기(self):
+        """사이드바 매물 메뉴를 열어 매물관리로 들어간다. 메뉴가 안 나타나면 실패 화면을 저장하고 False(호출한 쪽이 재시도·실패 처리를 정한다)."""
         사이드바매물버튼좌표 = 'body > div.page-container > div.page-sidebar-wrapper > div > ul > li:nth-child(3) > a > span.title'
         try:
             # [2026-09-02] 나스(도커) 환경이 로그인 직후 사이트 렌더링에 5초보다 오래 걸리는
@@ -907,9 +944,10 @@ class ObangAutomationWorker:
             )
             self.driver.save_screenshot(screenshot_path)
             print(f"🔍 사이드바 매물버튼을 못 찾음 — 실패 화면을 저장했습니다: {screenshot_path}")
-            raise
+            return False
         사이드바매물버튼.click() #사이드바 매물 클릭
         self.driver.find_element(By.CSS_SELECTOR, '#menu-product-1 > a').click() #매물->매물관리 클릭
+        return True
 
     def run(self):
         self.login_and_navigate()
