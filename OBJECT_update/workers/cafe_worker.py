@@ -41,6 +41,8 @@ class OsaninCafeAutomationWorker:
         self.보류 = 0
         self.실패 = 0
         self.보류_사유 = ''
+        self._로그인진단_완료 = False   # 실행당 한 번만 로그인 상태를 진단해 로그에 남긴다
+        self._로그인쿠키_없음 = False
 
     # ── DB ────────────────────────────────────────────────────────────────────────────────────────
     def _DB연결(self):
@@ -144,7 +146,7 @@ class OsaninCafeAutomationWorker:
     # ── 네이버 ────────────────────────────────────────────────────────────────────────────────────
     _조회_스크립트 = """
         const done = arguments[arguments.length - 1];
-        fetch(arguments[0], {credentials: 'include'}).then(r => done(r.status)).catch(() => done(0));
+        fetch(arguments[0], {credentials: 'include'}).then(r => r.text().then(t => done([r.status, t.slice(0, 200)]))).catch(e => done([0, String(e)]));
     """
     _삭제_스크립트 = """
         const done = arguments[arguments.length - 1];
@@ -152,15 +154,28 @@ class OsaninCafeAutomationWorker:
             method: 'POST', credentials: 'include',
             headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
             body: 'cafeId=' + arguments[0] + '&articleId=' + arguments[1] + '&requestFrom=A'
-        }).then(r => done(r.status)).catch(() => done(0));
+        }).then(r => r.text().then(t => done([r.status, t.slice(0, 300)]))).catch(e => done([0, String(e)]));
     """
 
     @staticmethod
     def _글조회주소(글번호):
         return f"https://apis.naver.com/cafe-web/cafe-articleapi/v2.1/cafes/{오산인_카페번호}/articles/{글번호}?query=&useCafeId=true&requestFrom=A"
 
-    def _글_상태코드(self, 글번호):
-        return self.driver.execute_async_script(self._조회_스크립트, self._글조회주소(글번호))
+    def _글_상태와_응답본문(self, 글번호):
+        상태, 본문 = self.driver.execute_async_script(self._조회_스크립트, self._글조회주소(글번호))
+        return 상태, re.sub(r'\s+', ' ', str(본문 or '')).strip()
+
+    def _네이버_로그인_진단(self):
+        """
+        지금 열린 네이버 화면 기준으로 "로그인돼 있는가"를 근거와 함께 돌려준다. :return: (로그인됨, 진단문장)
+        글 조회가 200이어도 로그인 증거가 아니다 — 공개 글은 로그인 없이도 읽히는데, 삭제만 거절돼 "삭제 호출 200인데 글이 남음"으로 나타났다(2026-12-11 실제 로그).
+        그래서 네이버 로그인 쿠키(NID_AUT·NID_SES)의 유무로 판단한다. 값은 읽지도 남기지도 않고 이름의 유무만 쓴다.
+        """
+        쿠키이름들 = {c.get('name') for c in self.driver.get_cookies()}
+        있음 = lambda 이름: '있음' if 이름 in 쿠키이름들 else '없음'
+        로그인됨 = 'NID_AUT' in 쿠키이름들 and 'NID_SES' in 쿠키이름들
+        제목 = re.sub(r'\s+', ' ', self.driver.title or '').strip()[:40]
+        return 로그인됨, f"네이버 로그인 진단 — 로그인쿠키 NID_AUT {있음('NID_AUT')} · NID_SES {있음('NID_SES')} / 열린주소 {self.driver.current_url} / 화면제목 {제목!r}"
 
     def _카페_화면_열기(self, 글):
         # 확장프로그램과 같은 이유로 지울 글의 주소로 연다 — 카페 첫 화면은 다른 도메인(section.cafe.naver.com)으로 넘어가 같은 출처 요청이 안 된다.
@@ -172,18 +187,22 @@ class OsaninCafeAutomationWorker:
         :return: ('deleted'|'already_gone'|'failed'|'login', 설명)  — 'login'은 네이버 로그인이 안 돼 있거나 권한이 없는 경우(이후 글도 같은 이유로 막히니 호출한 쪽이 멈춘다)
         """
         번호 = 글['글번호']
-        앞 = self._글_상태코드(번호)
+        앞, 앞본문 = self._글_상태와_응답본문(번호)
         if 앞 == 404:
             return 'already_gone', '이미 지워져 있었습니다'
         if 앞 in (401, 403):
-            return 'login', f'글을 읽지 못했습니다(HTTP {앞}) — NAS 크롬에 네이버 로그인이 안 돼 있거나 이 계정에 권한이 없습니다'
+            return 'login', f'글을 읽지 못했습니다(HTTP {앞}, 응답 {앞본문!r}) — NAS 크롬에 네이버 로그인이 안 돼 있거나 이 계정에 권한이 없습니다'
         if 앞 != 200:
-            return 'failed', f'글 조회 실패(HTTP {앞})'
-        삭제응답 = self.driver.execute_async_script(self._삭제_스크립트, 오산인_카페번호, 번호)
-        뒤 = self._글_상태코드(번호)
+            return 'failed', f'글 조회 실패(HTTP {앞}, 응답 {앞본문!r})'
+        if self._로그인쿠키_없음:
+            return 'login', '네이버 로그인 쿠키(NID_AUT·NID_SES)가 없어 삭제를 시도하지 않았습니다 — NAS 크롬에서 네이버 로그인이 필요합니다'
+        삭제상태, 삭제본문 = self.driver.execute_async_script(self._삭제_스크립트, 오산인_카페번호, 번호)
+        삭제본문 = re.sub(r'\s+', ' ', str(삭제본문 or '')).strip()
+        뒤, 뒤본문 = self._글_상태와_응답본문(번호)
         if 뒤 == 404:
             return 'deleted', '삭제했습니다'
-        return 'failed', f'삭제 호출(HTTP {삭제응답}) 뒤에도 글이 남아 있습니다(조회 HTTP {뒤})'
+        # 응답 본문을 그대로 남기는 이유: 삭제가 거절돼도 HTTP는 200일 수 있어 상태코드만으로는 거절 사유(로그인·권한·형식 오류)를 구분할 수 없다.
+        return 'failed', f'삭제 호출(HTTP {삭제상태}, 응답 {삭제본문!r}) 뒤에도 글이 남아 있습니다(조회 HTTP {뒤})'
 
     # ── 실행 ──────────────────────────────────────────────────────────────────────────────────────
     def _문제_알리기(self, 순번, 총, 문구):
@@ -221,6 +240,11 @@ class OsaninCafeAutomationWorker:
                         self._문제_알리기(순번, len(대기_글), f"   [⏸️ 카페 글 삭제 보류 - 매물 {새홈번호}] 직전 재확인에서 거래완료·삭제 상태가 아님(되살아난 매물)")
                         continue
                     self._카페_화면_열기(글)
+                    if not self._로그인진단_완료:
+                        self._로그인진단_완료 = True
+                        로그인됨, 진단문 = self._네이버_로그인_진단()
+                        self._문제_알리기(순번, len(대기_글), f"   [🔎 {진단문}]")
+                        self._로그인쿠키_없음 = not 로그인됨   # 이미 지워진 글(404)은 로그인 없이도 이력 정리가 되므로 여기서 멈추지 않고, 실제 삭제가 필요한 글에서만 멈춘다(_글_삭제)
                     결과, 설명 = self._글_삭제(글)
                     if 결과 in ('deleted', 'already_gone'):
                         self._삭제_이력_남기기(연결, 새홈번호, 글, 결과 == 'already_gone')
