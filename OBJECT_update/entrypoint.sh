@@ -36,7 +36,32 @@ elif [ "$1" = "login" ]; then
     echo "로그인이 끝나면 이 컨테이너를 중지(docker compose down)하면 됩니다."
     x11vnc -display :99 -forever -shared -rfbport 5900 -nopw &
     websockify --web=/usr/share/novnc/ 7900 localhost:5900 &
-    google-chrome --no-sandbox --disable-dev-shm-usage --disable-gpu --disable-software-rasterizer --user-data-dir=/app/OBJECT_update/daangn_profile "https://realty.daangn.com/ceo/home"
+
+    # 크롬은 프로필 폴더에 Singleton* 잠금 파일을 만들고 정상 종료할 때 지운다. 컨테이너는 매번 호스트명이
+    # 달라서, 이전 컨테이너가 크롬을 정상 종료하지 못하고 사라지면(강제 종료 등) 새 컨테이너의 크롬은 그 잠금을
+    # "다른 컴퓨터가 쓰는 중"으로 보고 열리지 않는다(2026-12-04 실제 로그: process_singleton_posix.cc 오류).
+    # 크롬이 직접 해결해주지 않으므로 시작 전에 치운다 — 종료 시점에 치우는 방식은 강제 종료되면 실행되지 않아 못 쓴다.
+    # 단, 새벽 5시 자동업데이트나 observe 컨테이너가 같은 프로필을 실제로 쓰는 중이라면 잠금을 지우면 그 크롬이 깨진다.
+    # 다른 컨테이너의 프로세스는 여기서 볼 수 없으므로, 잠금이 60분 넘게 묵었을 때만 "주인이 죽은 잠금"으로 보고 지운다
+    # (자동업데이트 실행은 15분 안팎). 이 기준은 직접 측정한 값이 아니라 그렇게 추정한 값이다.
+    # observe_carrot_exposure.py::프로필_사용중인지()는 같은 잠금 파일을 "쓰는 중이면 크롬을 띄우지 않는" 반대 용도로 본다.
+    PROFILE_DIR=/app/OBJECT_update/daangn_profile
+    if [ -n "$(find "$PROFILE_DIR" -maxdepth 1 -name SingletonLock 2>/dev/null)" ]; then
+        if [ -n "$(find "$PROFILE_DIR" -maxdepth 1 -name SingletonLock -mmin +60 2>/dev/null)" ]; then
+            echo "오래된 크롬 잠금 파일(60분 초과)을 지우고 크롬을 엽니다."
+            find "$PROFILE_DIR" -maxdepth 1 -name 'Singleton*' -delete
+        else
+            echo "⚠️ 크롬 잠금 파일이 60분 안에 만들어졌습니다. 자동업데이트 등 다른 크롬이 쓰는 중일 수 있어 지우지 않습니다."
+            echo "   크롬이 열리지 않으면 컨테이너를 중지하고, 해당 작업이 끝난 뒤 다시 실행하세요."
+        fi
+    fi
+
+    # 크롬을 백그라운드로 띄우고 종료 신호(컨테이너 중지)를 크롬에 직접 전달한다. 그냥 foreground로 두면 중지할 때
+    # 크롬이 정리 시간을 못 받고 강제 종료되어, 잠금 파일이 남고 로그인 쿠키가 저장되기 전에 끊길 수 있다.
+    google-chrome --no-sandbox --disable-dev-shm-usage --disable-gpu --disable-software-rasterizer --user-data-dir="$PROFILE_DIR" "https://realty.daangn.com/ceo/home" &
+    CHROME_PID=$!
+    trap 'kill -TERM "$CHROME_PID" 2>/dev/null; wait "$CHROME_PID" || true' TERM INT
+    wait "$CHROME_PID" || true
 elif [ "$1" = "observe" ]; then
     python observe_carrot_exposure.py
 elif [ "$1" = "obs-full-scan" ]; then
