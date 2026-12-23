@@ -12,6 +12,7 @@
 #   운영 DB를 확인/기록할 때 쓴다 — Xvfb 등 다른 준비가 필요 없는 가벼운 작업이라 별도
 #   분기로 뺐다.
 # - "obs-full-scan" / "obs-full-scan-apply" 인자: 오부사 수동 전체 점검(확인 모드 / 적용) — 아래 분기 주석 참고.
+# - "unattended-test <새홈번호,...>" 인자: 지정한 새홈번호의 당근 광고만 새벽 실행과 같은 경로로 갱신해 본다(아래 분기 주석 참고).
 # - "observe" 인자: 당근 목록 전체를 "보기만" 하고 pr_log에 기록한다(observe_carrot_exposure.py —
 #   당근 노출 규칙 규명용 관측, 2026-10-03). 새벽 5시 자동업데이트와 같은 크롬 프로필을 쓰므로
 #   DSM 작업 스케줄러에서 새벽 4~7시대를 피해 3시간마다 등록한다(겹치면 그 파일이 스스로 건너뛴다).
@@ -67,6 +68,17 @@ elif [ "$1" = "login" ]; then
     CHROME_PID=$!
     trap 'kill -TERM "$CHROME_PID" 2>/dev/null; wait "$CHROME_PID" || true' TERM INT
     wait "$CHROME_PID" || true
+elif [ "$1" = "unattended-test" ]; then
+    # 지정한 새홈번호의 당근 광고만 새벽 실행과 같은 코드·같은 NAS 로그인으로 갱신해 본다(2026-12-23). 새로 올린 광고는 광고시작 14일 경과
+    # 조건에 안 걸려 새벽 실행으로는 갱신되는지 볼 수 없어서 만들었다. 사용법: run_scheduled.sh unattended-test 561939,603169
+    # 결과 로그는 새벽 실행 로그(unattended_run.log)와 섞이지 않게 별도 파일에 남기고, 운영 상태(결과 카드·거래완료 기준일·알림)는 바꾸지 않는다.
+    # 새벽 실행과 같은 크롬 프로필을 쓰므로 같은 방식으로 묵은 잠금을 먼저 치운다 — 단, 새벽 4~7시대에는 돌리지 말 것(겹치면 서로의 크롬이 깨진다).
+    if [ -z "$2" ]; then
+        echo "사용법: unattended-test <새홈번호,새홈번호,...>  예) unattended-test 561939,603169" >&2
+        exit 1
+    fi
+    clear_stale_chrome_lock
+    python auto.py --unattended /app/OBJECT_update/logs/unattended_test_run.log --only-codes "$2"
 elif [ "$1" = "observe" ]; then
     python observe_carrot_exposure.py
 elif [ "$1" = "obs-full-scan" ]; then

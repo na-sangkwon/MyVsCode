@@ -1299,13 +1299,22 @@ def load_unattended_settings():
         'mode': rows['run_mode'],
     }
 
-def run_unattended(log_path):
+def run_unattended(log_path, 시험_새홈번호_목록=None):
     """
     Tkinter 팝업(설정입력/미리보기/진행창) 없이, cafe24 환경설정 카드에 저장된 값으로 곧바로
     실행하는 무인 모드. 나스 작업 스케줄러가 예약 시각에 이 함수를 호출하는 것을 전제로 만들었다 —
     사람이 지켜보지 않으므로 messagebox 경고창 대신 모든 상황(성공/실패)을 로그 파일에 남기는 것으로
     대체한다.
+
+    시험_새홈번호_목록: [지정 매물 시험 실행 — 2026-12-23 신규] 값이 있으면 새벽 실행과 같은 코드(obang_data()의
+    강제_새홈번호_목록, PC 프로그램 "새홈번호 테스트 모드"와 동일)로 "이 새홈번호의 당근 광고만" NAS에서 갱신해 본다.
+    새 광고는 광고시작 14일 경과·의뢰확인일 조건에 안 걸려 새벽 실행으로는 갱신되는지 볼 방법이 없어서 만들었다.
+    PC 프로그램은 PC 크롬 프로필을 써서 NAS 크롬의 당근 로그인을 검증하지 못하므로, 시험도 NAS 무인 경로로 돌려야 한다.
+    시험 실행은 운영 상태를 바꾸는 부수 작업(결과 카드 갱신, 거래완료 처리 기준일 이동, 담당자 알림, 오방·오부사·카페)을 하지 않는다.
     """
+    시험_실행 = bool(시험_새홈번호_목록)
+    # 환경설정 카드("최근 실행 결과")는 log_item='auto_update'를 읽는다 — 시험 결과가 거기 섞이면 그날 새벽 결과로 오인하므로 따로 남긴다.
+    결과_로그항목 = 'auto_update_test' if 시험_실행 else 'auto_update'
     def log(message):
         line = f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}"
         # 작업 스케줄러처럼 콘솔이 연결되지 않은 상태로 실행되면 stdout이 cp949로 잡혀
@@ -1332,8 +1341,8 @@ def run_unattended(log_path):
             now = datetime.datetime.now()
             cursor.execute(
                 """INSERT INTO pr_log (log_target, log_item, log_value, admin_id, log_wdate, log_wtime)
-                   VALUES ('system', 'auto_update', %s, '', %s, %s)""",
-                (f"[{result}] {message}", now.date().isoformat(), now.strftime('%H:%M:%S'))
+                   VALUES ('system', %s, %s, '', %s, %s)""",
+                (결과_로그항목, f"[{result}] {message}", now.date().isoformat(), now.strftime('%H:%M:%S'))
             )
             conn.commit()
             cursor.close(); conn.close()
@@ -1350,15 +1359,26 @@ def run_unattended(log_path):
 
     before_day = user_settings['before_day']
     target_mode = user_settings['mode']
+    if 시험_실행:
+        # 시험 대상은 "당근 광고 갱신"이라, 오방·오부사·카페는 끄고 신규/수정 업데이트 트랙만 돌린다. 설정 카드 값(run_mode 등)과
+        # 무관하게 고정하는 이유: 카드가 '거래완료만'이어도, 켜져 있지 않은 플랫폼이 있어도 시험은 항상 같은 조건으로 돌아야 결과를 비교할 수 있다.
+        user_settings.update({'obang': False, 'carrot': True, 'obs': False, 'cafe': False})
+        target_mode = 'update_only'
+        log(f"🧪 지정 매물 시험 실행 — 새홈번호 {', '.join(시험_새홈번호_목록)} 의 당근 광고만 갱신합니다 "
+            f"(결과 카드·거래완료 처리 기준일·담당자 알림은 건드리지 않고, 결과는 log_item='auto_update_test'로 남김)")
     오늘 = datetime.datetime.now().date()
     따라잡기_일수 = user_settings['거래완료_기준일수'] - before_day
-    if 따라잡기_일수 > 0:
+    if 따라잡기_일수 > 0 and not 시험_실행:
         log(f"⏪ 거래완료·삭제 처리 기간을 {user_settings['거래완료_시작일']}부터로 늘려 따라잡습니다 "
             f"(마지막으로 실패 없이 마친 실행일 {user_settings['거래완료_저장기준일']}, 기본 기간보다 {따라잡기_일수}일 더)"
             + (" — 상한(30일)에 걸려 더 오래된 건은 수동 전체점검이 필요합니다" if user_settings['거래완료_상한적용'] else ""))
 
     try:
-        obangData = obang_data(before_day, user_settings['obang'], user_settings['carrot'], 거래완료_시작일=user_settings['거래완료_시작일'])
+        obangData = obang_data(before_day, user_settings['obang'], user_settings['carrot'], 거래완료_시작일=user_settings['거래완료_시작일'],
+                               강제_새홈번호_목록=시험_새홈번호_목록 or None)
+        if 시험_실행:
+            # 지정한 번호가 대상에 안 잡힌 이유(의뢰 접수/진행 아님, 보증금·월세 없음, 당근 광고 없음 등)를 로그만 보고 알 수 있게 건수를 남긴다.
+            log(f"🧪 시험 대상 확인 — 당근 업데이트 대상 {len(obangData.get('당근_업데이트목록', []))}건 (지정 {len(시험_새홈번호_목록)}건)")
     except Exception:
         log(f"❌ DB 데이터 수집 실패 — 실행 중단:\n{traceback.format_exc()}")
         write_run_log('error', 'DB 데이터 수집 실패 — 로그 파일 확인 필요')
@@ -1377,6 +1397,11 @@ def run_unattended(log_path):
         summary = f"[모드: {counts.get('작업모드', '?')}] 🟠오방 — {counts.get('오방_요약')} | 🥕당근 — {counts.get('당근_요약')} | 🟦오부사 — {counts.get('오부사_요약')} | 📝오산인카페 — {counts.get('오산인카페_요약')}"
         log(f"✅ 무인 업데이트 사이클 완료 — {summary}")
         write_run_log('success', summary)
+
+        if 시험_실행:
+            # 거래완료 처리 기준일을 올리거나 담당자에게 알림을 보내면 운영 상태가 바뀐다 — 지정 매물만 돌린 시험 결과로 그렇게 하지 않는다.
+            log("🧪 지정 매물 시험 실행 종료 — 거래완료 처리 기준일 이동과 담당자 알림은 하지 않았습니다")
+            return
 
         # [2026-11-08] 거래완료·삭제를 한 건도 실패 없이 마쳤을 때만 처리 기준일을 오늘로 올린다 — 실패가 있거나 오부사가 중단됐거나
         # 거래완료·삭제를 안 도는 모드(업데이트만)였으면 올리지 않아, 다음 실행이 그 날짜부터 다시 잡는다. 오부사의 가격·필수항목
@@ -1407,6 +1432,21 @@ def run_unattended(log_path):
         log(f"❌ 실행 중 오류 발생(로그인 세션 만료 등 확인 필요):\n{traceback.format_exc()}")
         write_run_log('error', '실행 중 오류 발생(로그인 세션 만료 등) — 로그 파일 확인 필요')
 
+def 시험_새홈번호_인자_읽기(인자목록):
+    """
+    `--only-codes 561939,603169` 인자에서 새홈번호 목록을 꺼낸다(없으면 빈 목록 = 일반 새벽 실행).
+    새홈번호는 숫자뿐이라 숫자가 아닌 값이 섞이면 오타로 보고 중단한다 — 오타를 조용히 걸러내고 일부만 돌리면 "시험했는데 왜 안 됐지"의 원인이 가려진다.
+    """
+    if '--only-codes' not in 인자목록:
+        return []
+    위치 = 인자목록.index('--only-codes')
+    값 = 인자목록[위치 + 1] if 위치 + 1 < len(인자목록) else ''
+    번호목록 = [x.strip() for x in 값.split(',') if x.strip()]
+    잘못된_값 = [x for x in 번호목록 if not x.isdigit()]
+    if not 번호목록 or 잘못된_값:
+        raise SystemExit(f"--only-codes 값이 올바르지 않습니다(쉼표로 구분한 숫자 새홈번호여야 함): {값!r}")
+    return 번호목록
+
 def run_obs_full_scan(apply):
     """
     [2026-11-03 신규 — 사용자 결정] 오부사 수동 전체 점검. 매일 자동 실행은 "설정 기간 내 변경분"만 처리하므로, 기간을 놓친 건
@@ -1436,7 +1476,7 @@ def run_obs_full_scan(apply):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--unattended":
         log_path = sys.argv[2] if len(sys.argv) > 2 else "unattended_run.log"
-        run_unattended(log_path)
+        run_unattended(log_path, 시험_새홈번호_인자_읽기(sys.argv) or None)
     elif len(sys.argv) > 1 and sys.argv[1] == "--obs-full-scan":
         run_obs_full_scan(apply='--apply' in sys.argv)
     else:
