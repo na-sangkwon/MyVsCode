@@ -266,7 +266,9 @@ def getData(object_code_new, userid, userpw):
                     })           
     else:    
         print(f"작업중인 매물번호 object_code_new ===>{object_code_new}")
-        query = 'SELECT admin_id, ad_site, ad_code, ad_start, ad_end, ad_memo FROM pr_externalad WHERE object_code_new = "%s"' % object_code_new
+        # 당근은 숨김 처리된 기록(ad_del='Y')을 뺀다 — 사무소 변경으로 초기화한 옛 광고번호가 "이미 등록됨"으로 읽혀 신규등록이 막히지 않게 하기 위함(2026-12-23).
+        # 다른 사이트는 숨긴 기록까지 읽던 기존 동작에 기대는 곳이 있는지 확인하지 않아 그대로 둔다.
+        query = 'SELECT admin_id, ad_site, ad_code, ad_start, ad_end, ad_memo FROM pr_externalad WHERE object_code_new = "%s" AND (ad_site <> "당근" OR ad_del = "N")' % object_code_new
         cursor.execute(query)
         ad_res = cursor.fetchall() 
         ad_rows = cursor.rowcount

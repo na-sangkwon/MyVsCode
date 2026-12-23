@@ -2572,7 +2572,8 @@ def macro(data, user):
                     )
                     cursor = conn.cursor()
                     
-                    check_query = "SELECT * FROM pr_externalad WHERE object_code_new = %s AND ad_site = '당근'"
+                    # 살아 있는 기록(ad_del='N')만 본다 — 숨긴 옛 기록에 새 광고번호를 저장하면 화면에 새 광고가 안 보이고 옛 번호도 사라진다(2026-12-23)
+                    check_query = "SELECT * FROM pr_externalad WHERE object_code_new = %s AND ad_site = '당근' AND ad_del = 'N'"
                     cursor.execute(check_query, (object_code_new,))
                     existing_record = cursor.fetchone()
                     
@@ -2580,7 +2581,7 @@ def macro(data, user):
                         update_query = """
                             UPDATE pr_externalad 
                             SET ad_code = %s, ad_udate = %s, ad_utime = %s, ad_memo = %s, ad_start = %s, ad_end = %s
-                            WHERE object_code_new = %s AND ad_site = '당근'
+                            WHERE object_code_new = %s AND ad_site = '당근' AND ad_del = 'N'
                         """
                         cursor.execute(update_query, (daangn_code, current_date, current_time, new_ad_memo, ad_start, ad_end, object_code_new))
                         db_action_text = "기존 매물 정보 업데이트(UPDATE) 성공"
