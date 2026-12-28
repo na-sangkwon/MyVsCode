@@ -4037,7 +4037,9 @@ def _view_and_save(driver, payload, download_dir):
           f'(예전 방식은 파일이 생긴 뒤 약 1~2초 더 걸림)', flush=True)
     if not downloaded:
         return {'ok': False, 'message': f'다운로드가 완료되지 않았습니다(60초 대기) — 열람까지는 진행됐습니다. | {_diag_snapshot(driver)}'}
-    return {'ok': True, 'file_path': downloaded, 'message': '', 'pending_filing_notice': notice_seen}
+    # [2026-12-28, 사용자 승낙] 접수 중인 신청사건 안내가 떴는지를 호출부로 올린다 — 예전엔 여기서 끝나 직원 화면에 전해지지 않았다.
+    # local_helper/main.py가 'pending_filing'으로 서버에 보고해 pr_object_document.pending_filing에 남는다.
+    return {'ok': True, 'file_path': downloaded, 'message': '', 'pending_filing': notice_seen}
 
 
 def _wait_for_download(download_dir, timeout=60):
@@ -4676,7 +4678,7 @@ def issue_real_estate_register(payload, credentials, options=None):
                 return result
             save_result = _view_and_save(driver, payload, download_dir)
             result.update({'ok': save_result.get('ok', False), 'file_path': save_result.get('file_path', ''),
-                            'message': save_result.get('message', '')})
+                            'message': save_result.get('message', ''), 'pending_filing': save_result.get('pending_filing', False)})
             return result
         if routed != 'payment-prep':
             result['message'] = f'결제 화면 진입 중 예상하지 못한 화면이 나타났습니다. | {_diag_snapshot(driver)}'
@@ -4762,7 +4764,7 @@ def issue_real_estate_register(payload, credentials, options=None):
         save_result = _view_and_save(driver, payload, download_dir)
         print(f'[진행] 열람·다운로드 결과 — ok={save_result.get("ok")}, file_path={save_result.get("file_path")}', flush=True)
         result.update({'ok': save_result.get('ok', False), 'file_path': save_result.get('file_path', ''),
-                        'message': save_result.get('message', '')})
+                        'message': save_result.get('message', ''), 'pending_filing': save_result.get('pending_filing', False)})
         return result
 
     except (NoSuchWindowException, InvalidSessionIdException):
@@ -5052,7 +5054,8 @@ def issue_real_estate_registers_bulk(items, credentials, options=None):
             print(f'[{i + 1}번째 다운로드 결과]', save_result, flush=True)
             results[i] = dict(results[i], ok=bool(save_result.get('ok')),
                                file_path=save_result.get('file_path', ''),
-                               message=save_result.get('message', ''))
+                               message=save_result.get('message', ''),
+                               pending_filing=save_result.get('pending_filing', False))
 
         print('[진행] 일괄발급 완료', flush=True)
         return {'ok': True, 'message': '', 'user_cancelled': False, 'results': results}
