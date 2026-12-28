@@ -86,6 +86,20 @@ _삭제_동지번_패턴 = re.compile(rf'([가-힣0-9]+(?:동|리|가))\s*({_삭
 _삭제_호실_패턴 = re.compile(r'(\d+)\s*호')
 
 
+def 오부사번호_조회식(커서, 별칭='o'):
+    """
+    SQL에서 오부사 매물번호를 읽는 식을 돌려준다(없으면 빈 문자열).
+    [2026-12-28] 관리번호(object_code_new)와 오부사 번호(object_code_obs)가 나뉘었다. 칸이 아직 없는 DB에서는 예전 규칙(관리번호가
+    5자리면 그 번호가 곧 오부사 번호)으로 읽어, 이 코드가 DB보다 먼저 배포돼도 처리 대상이 달라지지 않는다.
+    ⚠ 웹의 core/lib/lib_external_ad.php::objectCodeObsValueSql()과 같은 규칙이다 — 하나를 고치면 다른 쪽도 맞출 것.
+    커서 종류(튜플/딕셔너리)와 무관하게 쓰도록 조회 결과의 행 유무만 본다.
+    """
+    커서.execute("SHOW COLUMNS FROM pr_object LIKE 'object_code_obs'")
+    if 커서.fetchone():
+        return f"{별칭}.object_code_obs"
+    return f"(CASE WHEN CHAR_LENGTH({별칭}.object_code_new) = 5 THEN {별칭}.object_code_new ELSE '' END)"
+
+
 def 삭제대상_후보_조회(연결생성, 시작일=None, 종료일=None):
     """
     [삭제 허용 조건 ①] DB에서 삭제된 매물 후보를 찾는다 — 의뢰와 매물이 모두 삭제 상태(request_del='Y', object_del='Y')이고
@@ -133,11 +147,13 @@ def 삭제_직전_재확인(연결생성, 사이트, 외부번호, object_code_n
             cur.execute("""SELECT COUNT(*) FROM pr_externalad a JOIN pr_object o ON o.object_code_new = a.object_code_new
                            WHERE a.ad_site = '당근' AND a.ad_code = %s AND a.ad_del = 'N' AND o.object_del = 'N'""", (외부번호,))
         elif 사이트 == '오부사':
-            # 오부사 번호 = 새홈번호(5자리 규칙, lib_external_ad.php::externalAdDecideMode와 같다). 5자리가 아니면 오부사 번호일
-            # 근거가 없고, 그 번호의 활성 매물이 있으면 다른 매물이다.
-            if len(외부번호) != 5 or 외부번호 != str(object_code_new):
-                return False, '오부사 번호 규칙(5자리, 새홈번호와 동일)에 맞지 않음'
-            cur.execute("SELECT COUNT(*) FROM pr_object WHERE object_code_new = %s AND object_del = 'N'", (외부번호,))
+            # 지우려는 매물에 지금도 그 오부사 번호가 적혀 있어야 하고(그 사이 연결이 바뀌었으면 지울 근거가 없다), 그 번호의 활성
+            # 매물이 있으면 다른 매물이다.
+            오부사번호식 = 오부사번호_조회식(cur)
+            cur.execute(f"SELECT COUNT(*) FROM pr_object o WHERE o.object_code_new = %s AND {오부사번호식} = %s", (str(object_code_new), 외부번호))
+            if len(외부번호) != 5 or cur.fetchone()[0] == 0:
+                return False, '오부사 번호 규칙(5자리, 삭제된 매물에 적힌 오부사 번호와 동일)에 맞지 않음'
+            cur.execute(f"SELECT COUNT(*) FROM pr_object o WHERE {오부사번호식} = %s AND o.object_del = 'N'", (외부번호,))
         else:
             return False, f"알 수 없는 사이트 '{사이트}'"
         if cur.fetchone()[0] > 0:
@@ -318,7 +334,7 @@ def 자동업데이트_담당자_알림_보내기(연결생성, 서비스토큰,
                     "JOIN pr_object o ON o.object_code_new=a.object_code_new LEFT JOIN pr_request r ON r.request_code=o.request_code "
                     "WHERE a.ad_site='당근' AND a.ad_code=%s ORDER BY a.ad_no DESC LIMIT 1"),
             '오부사': ("SELECT o.object_code_new, o.request_code, o.object_address, r.admin_id FROM pr_object o "
-                     "LEFT JOIN pr_request r ON r.request_code=o.request_code WHERE o.object_code_new=%s AND o.object_del='N' LIMIT 1"),
+                     f"LEFT JOIN pr_request r ON r.request_code=o.request_code WHERE {오부사번호_조회식(커서)}=%s AND o.object_del='N' LIMIT 1"),
         }
         for 항목 in (조치목록 or []):
             try:

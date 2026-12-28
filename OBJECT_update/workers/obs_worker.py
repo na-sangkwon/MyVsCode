@@ -15,7 +15,7 @@ from selenium.common.exceptions import TimeoutException, UnexpectedAlertPresentE
 
 # 삭제 매물 처리의 공용 판정(동일 매물 증명·번호 단독 소유·직전 재확인·기록)은 오방·당근과 같은 함수를 쓴다.
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
-from util.property_utils import 삭제_허용_판정, 삭제_기록_남기기
+from util.property_utils import 삭제_허용_판정, 삭제_기록_남기기, 오부사번호_조회식
 
 # [동기화 주의] 같은 구조(공용계정 API 조회 → 로그인 → 사이트 상태 읽기 → 처리 → DB 반영)를 따르는
 # 짝꿍 워커는 obang_worker.py(오방)다. 공통 흐름(모드 해석, 요약 카운트 형식)을 고칠 땐 그쪽과
@@ -222,29 +222,36 @@ class ObsAutomationWorker:
 
     def DB_오부사후보_조회(self):
         """
-        새홈번호가 5자리인 매물만 오부사 번호일 가능성이 있다(lib_external_ad.php::externalAdDecideMode의
-        규칙과 같다). 다만 5자리라고 해서 반드시 오부사에 있는 건 아니다(2026-10-03 실측: 오부사 최대번호
-        10573 초과인 5자리 번호 234건이 DB에 있음) — 그래서 사이트 목록과 겹치는 것만, 주소까지 대조해서
-        처리한다(아래 주소_일치_여부).
+        오부사 번호가 적힌 매물을 {오부사 번호: 행}으로 돌려준다. 사이트에 보내는 번호는 이 열쇠(오부사 번호)이고, DB에 쓰거나
+        기록할 때는 행의 object_code_new(관리번호)를 쓴다 — 2026-12-28부터 두 번호는 서로 다를 수 있다.
+        번호가 적혀 있어도 반드시 오부사에 있는 건 아니다(2026-10-03 실측: 오부사 최대번호 10573 초과인 5자리
+        번호 234건이 DB에 있음) — 그래서 사이트 목록과 겹치는 것만, 주소까지 대조해서 처리한다(아래 주소_일치_여부).
+        같은 오부사 번호가 삭제된 매물과 활성 매물에 함께 적힐 수 있어(삭제 후 다시 접수해 기존 광고에 연결한 경우), 활성 매물을
+        뒤에 읽어 그쪽이 남게 한다 — 삭제된 쪽이 남으면 지금 나가는 광고가 갱신·비공개 대상에서 빠진다.
         """
         conn = self._DB연결()
         try:
             cur = conn.cursor(pymysql.cursors.DictCursor)
             # request_*/관심여부는 갱신_대상_여부()가 오방과 같은 기준(최근 의뢰확인 또는 관심 매물)으로
             # 갱신 대상을 고르기 위한 값이다. LEFT JOIN이라 의뢰가 없는 매물도 행은 그대로 나온다.
-            cur.execute("SELECT o.object_code_new, o.object_status, o.object_del, o.obs_open_yn, o.object_address, "
+            오부사번호식 = 오부사번호_조회식(cur)
+            cur.execute(f"SELECT {오부사번호식} AS object_code_obs, o.object_code_new, o.object_status, o.object_del, o.obs_open_yn, o.object_address, "
                         "o.object_ttype, o.object_tmoney1, o.object_tmoney2, o.object_udate, "
                         "p.request_status, p.request_date, p.request_del, p.request_udate, "
                         "EXISTS(SELECT 1 FROM pr_request_fix f WHERE f.request_code=o.request_code AND f.fix_del='N') AS 관심여부 "
                         "FROM pr_object o LEFT JOIN pr_request p ON p.request_code=o.request_code "
-                        "WHERE CHAR_LENGTH(o.object_code_new)=5")
-            return {str(r['object_code_new']): r for r in cur.fetchall()}
+                        f"WHERE {오부사번호식} <> '' ORDER BY (o.object_del='N') ASC")
+            return {str(r['object_code_obs']): r for r in cur.fetchall()}
         finally:
             conn.close()
 
     @staticmethod
     def 활성매물_여부(db행):
         return db행['object_status'] == '중개요청' and db행['object_del'] == 'N'
+
+    def _강제목록_포함여부(self, 코드, db행):
+        # 테스트 모드에 사람이 넣는 번호는 관리번호일 수도 오부사 번호일 수도 있어 둘 다 받는다.
+        return self.강제_새홈번호_목록 is None or bool({코드, str(db행['object_code_new'])} & self.강제_새홈번호_목록)
 
     def 갱신_대상_여부(self, db행, 오늘):
         """
@@ -380,7 +387,7 @@ class ObsAutomationWorker:
         "var o=window.open_alert_modal;window.open_alert_modal=function(a,b,c,id){window.__obsRejects.push([b,id||'']);return o.apply(this,arguments);};}"
     )
 
-    def DB_보정값_조회(self, 코드):
+    def DB_보정값_조회(self, 관리번호):
         """
         저장 거부 사유를 채울 때 쓸 DB 값 묶음. 값이 비었거나 0인 항목은 아예 넣지 않는다(= 출처 없음으로 취급).
         토지·건물·호실을 고르는 조인은 auto.py::obang_data의 o_query와 같은 규칙이다 — 하나를 고치면 다른 쪽도 맞출 것.
@@ -400,7 +407,7 @@ class ObsAutomationWorker:
                 ) AND l.land_del = 'N'
                 LEFT JOIN pr_building AS b ON b.building_code = (SELECT bi.building_code FROM pr_building_group_item bi WHERE bi.building_group_code = o.building_group_code LIMIT 1) AND b.building_del = 'N'
                 LEFT JOIN pr_room AS r ON r.room_code = (SELECT ri.room_code FROM pr_room_group_item ri WHERE ri.room_group_code = o.room_group_code LIMIT 1) AND r.room_del = 'N'
-                WHERE o.object_code_new = %s LIMIT 1""", (코드,))
+                WHERE o.object_code_new = %s LIMIT 1""", (관리번호,))
             행 = cur.fetchone() or {}
         finally:
             conn.close()
@@ -486,7 +493,7 @@ class ObsAutomationWorker:
                 "if(!o) return false; s.value=o.value; $(s).trigger('change'); return true;", 칸, 값))
         return False
 
-    def _저장하고_거부사유_해결하기(self, 코드):
+    def _저장하고_거부사유_해결하기(self, 코드, 관리번호):
         """
         수정 폼의 [매물 저장]을 누르고, 필수항목 때문에 거부되면 규칙표대로 채워 다시 저장한다(통과할 때까지 반복).
         거부 사유를 하나라도 못 채우면 그 자리에서 멈춘다 — 저장은 거부된 채라 사이트에는 아무것도 반영되지 않는다
@@ -531,7 +538,7 @@ class ObsAutomationWorker:
                 return 결과, 해결한   # 어느 항목인지 모르거나, 같은 항목이 되풀이되거나, 너무 길어지면 사람에게 넘긴다
             시도한_항목.add(tuple(거부))
             if 보정값 is None:
-                보정값 = self.DB_보정값_조회(코드)
+                보정값 = self.DB_보정값_조회(관리번호)
             해결됨 = self._알림창_거부항목_해결(거부[0], 보정값) if 알림문구 else self._거부항목_해결(거부[0], 거부[1], 보정값)
             if not 해결됨:
                 return 결과, 해결한
@@ -563,7 +570,7 @@ class ObsAutomationWorker:
                 self._입력칸_값_넣기(self.driver.find_element(By.NAME, 이름), 값)
             # 필수항목 때문에 거부되면 규칙표대로 자동으로 채워 다시 저장한다. DB에도 값이 없어 못 채우는 항목(예:
             # 10039 화장실)은 사유를 그대로 로그에 남기고 실패로 둔다 — 임의로 채우지 않는다.
-            결과, 해결한 = self._저장하고_거부사유_해결하기(코드)
+            결과, 해결한 = self._저장하고_거부사유_해결하기(코드, str(db행['object_code_new']))
             if 결과 != '이동함':
                 print(f"   [❌ 가격 저장 거부 - 사람이 채워야 함 - 오부사 {코드}] {결과}")
                 self._직전_실패사유 = f"오부사가 가격 저장을 거부했습니다: {결과}"
@@ -636,7 +643,7 @@ class ObsAutomationWorker:
                 return '실패'
             for 이름, 값 in 목표.items():
                 self._입력칸_값_넣기(self.driver.find_element(By.NAME, 이름), 값)
-            결과, 해결한 = self._저장하고_거부사유_해결하기(코드)
+            결과, 해결한 = self._저장하고_거부사유_해결하기(코드, str(db행['object_code_new']))
             if 결과 != '이동함':
                 print(f"   [❌ 거래유형 저장 거부 - 사람이 채워야 함 - 오부사 {코드}] {결과}")
                 self._직전_실패사유 = f"오부사가 거래유형 저장을 거부했습니다: {결과}"
@@ -723,7 +730,7 @@ class ObsAutomationWorker:
 
         갱신대기, 비공개대기, 삭제대기 = [], [], []
         def 대상인가(코드):
-            return self.강제_새홈번호_목록 is None or 코드 in self.강제_새홈번호_목록
+            return self._강제목록_포함여부(코드, db[코드])
 
         for 코드, db행 in db.items():
             if not 대상인가(코드):
@@ -824,19 +831,20 @@ class ObsAutomationWorker:
             진행 += 1
             self._알림(진행, max(총, 1), f"🗑️ 오부사 삭제 매물 정리 중... ({진행}/{총})")
             db행, 행 = db[코드], 사이트[코드]
-            # [삭제 허용 조건 ②③ + ①③ 직전 재확인] 오부사 번호 = 새홈번호이므로 외부번호와 새홈번호가 같다.
-            허용, 사유 = 삭제_허용_판정(self._DB연결, '오부사', 코드, 코드, db행.get('object_address'), 행.get('addr'))
+            관리번호 = str(db행['object_code_new'])
+            # [삭제 허용 조건 ②③ + ①③ 직전 재확인]
+            허용, 사유 = 삭제_허용_판정(self._DB연결, '오부사', 코드, 관리번호, db행.get('object_address'), 행.get('addr'))
             if not 허용:
                 print(f"   [⏸️ 삭제 보류 - 오부사 {코드}] {사유}")
                 if self.적용:   # 확인 모드는 어떤 기록도 남기지 않는다
-                    삭제_기록_남기기('오부사', 코드, 코드, 행.get('addr'), 행.get('price'), '삭제보류', 사유)
+                    삭제_기록_남기기('오부사', 코드, 관리번호, 행.get('addr'), 행.get('price'), '삭제보류', 사유)
                 self.skip_count += 1
                 continue
             if not self.적용:
                 print(f"   [👀 확인 모드 - 삭제 예정 - 오부사 {코드}] 허용 조건 통과 — {행.get('addr')} / {행.get('deal')} {행.get('price')}")
                 self.skip_count += 1
                 continue
-            삭제_기록_남기기('오부사', 코드, 코드, 행.get('addr'), 행.get('price'), '삭제전')
+            삭제_기록_남기기('오부사', 코드, 관리번호, 행.get('addr'), 행.get('price'), '삭제전')
             res = self._요청('/admin_item/delete_item_row', 'id=' + urllib.parse.quote(코드))
             if res.get('status') != 200:
                 print(f"   [❌ 삭제 요청 실패 - 오부사 {코드}] {res}")
@@ -862,13 +870,14 @@ class ObsAutomationWorker:
                                 '오부사 관리화면에서 해당 매물을 직접 비공개로 바꿔 주세요')
         # [삭제 허용 조건 ④ 사후 검증] 삭제 요청이 200이어도 사이트 목록에 그 번호가 남아 있으면 삭제된 것이 아니다.
         for 코드, 주소, 가격 in 삭제시도:
+            관리번호 = str(db[코드]['object_code_new'])
             if 코드 not in 사이트:
                 self.delete_ok += 1
-                삭제_기록_남기기('오부사', 코드, 코드, 주소, 가격, '삭제완료')
+                삭제_기록_남기기('오부사', 코드, 관리번호, 주소, 가격, '삭제완료')
             else:
                 self.error_count += 1
                 print(f"   [❌ 삭제 미반영 - 오부사 {코드}] 삭제 요청 뒤에도 사이트 목록에 남아 있습니다")
-                삭제_기록_남기기('오부사', 코드, 코드, 주소, 가격, '삭제실패', '삭제 요청 뒤에도 사이트 목록에 남아 있음')
+                삭제_기록_남기기('오부사', 코드, 관리번호, 주소, 가격, '삭제실패', '삭제 요청 뒤에도 사이트 목록에 남아 있음')
                 self._조치필요_추가('거래완료삭제', 코드, '프로중개인에서 삭제된 매물인데 오부사에서 삭제되지 않았습니다',
                                 '오부사 관리화면에서 해당 매물을 직접 삭제해 주세요')
 
@@ -887,13 +896,13 @@ class ObsAutomationWorker:
         바꿀것 = []
         for 코드, db행 in db.items():
             행 = 사이트.get(코드)
-            if 행 is None or (self.강제_새홈번호_목록 is not None and 코드 not in self.강제_새홈번호_목록):
+            if 행 is None or not self._강제목록_포함여부(코드, db행):
                 continue
             if not self.주소_일치_여부(db행, 행):
                 continue
             실제 = 'Y' if 행['pub'] else 'N'
             if db행['obs_open_yn'] != 실제:
-                바꿀것.append((실제, 코드))
+                바꿀것.append((실제, str(db행['object_code_new'])))
         if not 바꿀것:
             return
         try:
