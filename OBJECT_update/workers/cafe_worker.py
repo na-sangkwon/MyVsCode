@@ -56,6 +56,8 @@ class OsaninCafeAutomationWorker:
         기간 조건은 두지 않는다: 오방·당근 비공개는 "수정일이 기간 안인 건"만 잡아 며칠 놓치면 밀리지만, 카페 글은 "아직 지우지 않은 글이 있는 매물"
         (거래완료는 pr_object.cafe_live_cnt>0)이라는 조건 자체가 처리하면 사라지는 대기열이라 기간으로 자를 이유가 없다.
         삭제된 매물은 cafe_live_cnt를 갱신하지 않으므로(PHP refreshObjectCafeLiveCnt가 object_del='N'만 갱신) 카페 글 이력이 있는 것만 이력으로 걸러낸다.
+        [2026-12-28 추가] 의뢰는 살아 있는데 매물만 숨겨진 채 성공·실패로 끝난 경우(필지 변경 뒤 방치)도 이력 쪽에서 함께 찾는다
+        (auto.py::숨긴채_종료된_매물_조회와 같은 기준 — ⚠️ 동기화).
         """
         커서 = 연결.cursor()
         커서.execute("""SELECT DISTINCT o.object_code_new FROM pr_request p
@@ -69,7 +71,7 @@ class OsaninCafeAutomationWorker:
                         JOIN pr_object o ON o.object_code_new = l.log_item
                         JOIN pr_request p ON p.request_code = o.request_code
                         WHERE l.log_target = 'object' AND l.log_value LIKE '네이버카페 올림%'
-                          AND o.object_del = 'Y' AND p.request_del = 'Y'""")
+                          AND o.object_del = 'Y' AND (p.request_del = 'Y' OR (p.tr_type = '내놓기' AND p.request_status IN ('성공','실패')))""")
         코드들 |= {str(행[0]) for 행 in 커서.fetchall()}
         커서.close()
         return sorted(코드들)
@@ -83,7 +85,7 @@ class OsaninCafeAutomationWorker:
         if not 행:
             커서.close()
             return False
-        if 행[0] == 'Y' and 행[1] == 'Y':
+        if 행[0] == 'Y' and (행[1] == 'Y' or 행[2] in ('성공', '실패')):
             커서.close()
             return True
         # 삭제가 아니면 거래완료(성공·실패)여야 한다. request_code가 같은 매물이 의뢰 하나에 묶이는 것은 아니라(여러 매물이 한 의뢰),

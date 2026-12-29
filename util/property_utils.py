@@ -105,8 +105,8 @@ def 삭제대상_후보_조회(연결생성, 시작일=None, 종료일=None):
     [삭제 허용 조건 ①] DB에서 삭제된 매물 후보를 찾는다 — 의뢰와 매물이 모두 삭제 상태(request_del='Y', object_del='Y')이고
     삭제 시각(pr_request.request_udate)이 [시작일, 종료일] 안인 것. 시작일이 None이면 기간 제한 없이 전체(수동 전체 스캔용).
     삭제 시각을 request_udate로 보는 근거: 프로중개인의 주요 삭제 경로(lib_client.php, lib_request.php 2곳)는 의뢰를 삭제하며
-    request_udate를 삭제 시각으로 갱신한다(코드 확인). 단, 기간 만료 의뢰를 지우는 자동삭제(deleteRequestsAutomatically)는 날짜를
-    갱신하지 않아 이 기준으로는 안 잡힌다 — 그런 건 수동 전체 스캔으로만 잡힌다.
+    request_udate를 삭제 시각으로 갱신한다(코드 확인). 기간 만료 의뢰를 지우는 자동삭제(deleteRequestsAutomatically)도 2026-12-28 수정부터
+    날짜를 남긴다 — 그 수정이 서버에 반영되기 전에 자동삭제된 건은 수동 전체 스캔으로만 잡힌다.
     :return: [{'object_code_new','object_code_obang','object_address','request_code','request_udate'}]
     """
     sql = """SELECT o.object_code_new, o.object_code_obang, o.object_address, o.request_code, p.request_udate

@@ -214,6 +214,11 @@ class MyApp(QWidget):
 
     self.obsBtn = QPushButton('오부사', self)  # '오부사' 버튼 생성
     self.obsBtn.clicked.connect(self.obsThread)
+    # [2026-12-28 막음 — 사용자 요청] obs.py는 번호가 5자리가 아니면 무조건 신규 등록으로 본다. 관리번호(6자리)와 오부사
+    # 매물번호가 분리되면 이미 올린 매물도 6자리라 같은 매물이 두 번 등록될 수 있다. 쓰는 직원이 없어 obs.py를 고치는
+    # 대신 막았다. 다시 쓰려면 obs.py가 오부사 매물번호(object_code_obs)로 신규/수정을 가르게 먼저 고칠 것.
+    self.obsBtn.setEnabled(False)
+    self.obsBtn.setToolTip('오부사는 프로중개인 웹의 [외부광고 관리] 창에서 등록하세요.')
 
     self.hanbangBtn = QPushButton('한방', self)  # '한방' 버튼 생성
     self.hanbangBtn.clicked.connect(self.hanbangThread)
@@ -354,9 +359,9 @@ class MyApp(QWidget):
       """ 매물번호 입력 상태에 따라 버튼 활성화/비활성화 설정 """
       is_empty = not self.objectInput.text().strip()  # 공백 여부 확인
 
-      # '네이버' 버튼을 제외한 버튼 리스트
+      # '네이버' 버튼을 제외한 버튼 리스트 ('오부사'는 막아 둔 버튼이라 여기서 다시 켜지지 않게 뺐다)
       buttons = [
-          self.startBtn, self.obangPipelineBtn, self.obsBtn, self.hanbangBtn, self.zigbangBtn, self.dabangBtn,
+          self.startBtn, self.obangPipelineBtn, self.hanbangBtn, self.zigbangBtn, self.dabangBtn,
           self.BuildingRegisterBtn, self.RegistrationCertBtn, self.daangnBtn
       ]
 

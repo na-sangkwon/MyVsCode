@@ -292,21 +292,25 @@ class ObsAutomationWorker:
 
     def 거래완료_대상_여부(self, db행, 오늘):
         """
-        거래완료 비공개 대상 — 오방·당근과 같은 기준(auto.py::obang_data의 거래완료 조회): 의뢰가 성공/실패이고 의뢰일
-        (request_date)이 설정 기간 안. 전체점검은 기간 제한 없이 DB 거래완료 매물 전체(삭제된 매물은 삭제_대상_여부 쪽).
+        거래완료 비공개 대상 — 오방·당근과 같은 기준(auto.py::obang_data의 거래완료 조회): 의뢰가 성공/실패이고 매물수정일
+        (object_udate)이 설정 기간 안. 전체점검은 기간 제한 없이 DB 거래완료 매물 전체(삭제된 매물은 삭제_대상_여부 쪽).
+        [2026-12-28 변경, 사용자 승낙] ① 기간 기준을 의뢰확인일(request_date)에서 매물수정일로 바꿨다 — 오방은 2026-11-08에 같은 이유로 바꿨는데
+        오부사만 남아, 의뢰 확인 없이 종료만 기록한 매물(10620)의 광고가 공개로 남았다. ② 매물이 숨겨졌어도(object_del='Y') 의뢰가 살아 있으면
+        대상이다 — 필지 변경 뒤 매물이 숨겨진 채 의뢰가 끝난 경우(auto.py::숨긴채_종료된_매물_조회와 같은 기준). 같은 번호를 쓰는 활성 매물이
+        있으면 DB_오부사후보_조회()가 활성 쪽 행만 남기므로 다른 매물의 광고를 내리지 않는다.
         """
-        if db행['object_del'] == 'Y':
+        if db행['object_del'] == 'Y' and db행.get('request_del') != 'N':
             return False
         if self.전체점검:
             return db행['object_status'] == '거래완료'
         if db행.get('request_status') not in ('성공', '실패') or db행.get('request_del') == 'Y':
             return False
-        return self._설정기간_안인가(db행.get('request_date'), 오늘, self.거래완료_기준일수)
+        return self._설정기간_안인가(db행.get('object_udate'), 오늘, self.거래완료_기준일수)
 
     def 삭제_대상_여부(self, db행, 오늘):
         """
         [삭제 허용 조건 ①] 의뢰와 매물이 모두 삭제 상태이고 삭제 시각(request_udate)이 설정 기간 안. 전체점검은 기간 제한 없음.
-        기간 기준의 근거와 한계(자동삭제 경로는 날짜를 안 남김)는 util/property_utils.py::삭제대상_후보_조회 참고.
+        기간 기준의 근거와 한계(2026-12-28 수정 전의 자동삭제는 날짜가 없음)는 util/property_utils.py::삭제대상_후보_조회 참고.
         """
         if db행['object_del'] != 'Y' or db행.get('request_del') != 'Y':
             return False

@@ -352,6 +352,29 @@ def show_update_preview(data, before_day, user_settings):
     root.mainloop()
     return proceed
 
+def 숨긴채_종료된_매물_조회(cursor, 거래완료_조건):
+    """
+    [2026-12-28 신규, 사용자 승낙] 매물은 숨겨졌는데(object_del='Y') 의뢰는 살아 있는 채 성공·실패로 끝난 매물의 사이트 번호를 찾는다.
+    필지를 바꾼 뒤 건물·호실을 다시 넣지 않고 의뢰를 끝내면 이렇게 되는데, 평소 거래완료 조회는 숨기지 않은 매물만 봐서 광고가 공개로 남았다.
+    숨긴 사이 다른 매물이 같은 번호를 쓰게 됐으면 그 번호는 뺀다 — 지금 나가는 다른 매물의 광고를 내리는 사고를 막기 위함.
+    오부사는 obs_worker.py::거래완료_대상_여부, 카페 글은 cafe_worker.py가 같은 기준을 따로 갖고 있다 — ⚠️ 동기화.
+    :param 거래완료_조건: obang_data()의 거래완료 조회와 같은 기간(또는 테스트 의뢰코드) 조건
+    :return: (오방 {오방코드: 관리번호}, 당근 광고번호 집합)
+    """
+    공통조건 = f"""o.object_del = 'Y' AND p.request_del = 'N' AND p.request_main <> '전체' AND p.tr_type = '내놓기'
+                 AND p.request_status IN ('성공','실패') AND {거래완료_조건}"""
+    cursor.execute(f"""SELECT o.object_code_obang, o.object_code_new FROM pr_object AS o JOIN pr_request AS p ON p.request_code = o.request_code
+                       WHERE {공통조건} AND o.object_code_obang <> ''
+                         AND NOT EXISTS (SELECT 1 FROM pr_object x WHERE x.object_del = 'N' AND x.object_code_obang = o.object_code_obang)""")
+    오방 = {str(r['object_code_obang']): str(r['object_code_new']) for r in cursor.fetchall()}
+    cursor.execute(f"""SELECT a.ad_code FROM pr_object AS o JOIN pr_request AS p ON p.request_code = o.request_code
+                       JOIN pr_externalad AS a ON a.object_code_new = o.object_code_new AND a.ad_site = '당근' AND a.ad_del = 'N'
+                       WHERE {공통조건} AND a.ad_code <> ''
+                         AND NOT EXISTS (SELECT 1 FROM pr_externalad b JOIN pr_object x ON x.object_code_new = b.object_code_new AND x.object_del = 'N'
+                                         WHERE b.ad_site = '당근' AND b.ad_del = 'N' AND b.ad_code = a.ad_code)""")
+    return 오방, {str(r['ad_code']) for r in cursor.fetchall()}
+
+
 def obang_data(before_day, 오방_선택=True, 당근_선택=True, 강제_새홈번호_목록=None, 거래완료_시작일=None):
     """
     기존 DB 로직에 당근 데이터 매핑 연동을 결합한 데이터 수집 함수.
@@ -631,6 +654,12 @@ def obang_data(before_day, 오방_선택=True, 당근_선택=True, 강제_새홈
         cursor.execute(f"SELECT ad_code FROM pr_externalad WHERE ad_site = '당근' AND ad_del = 'N' AND object_code_new IN ({자리표시자})",
                        tuple(거래완료_새홈번호들))
         dang_complete_set = set(str(r['ad_code']) for r in cursor.fetchall() if r['ad_code'])
+
+    # 매물이 숨겨진 채 끝난 의뢰의 광고도 함께 내린다(함수 설명 참고).
+    숨긴_오방, 숨긴_당근 = 숨긴채_종료된_매물_조회(cursor, 거래완료_조건)
+    obang_complete += [코드 for 코드 in 숨긴_오방 if 코드 not in 거래완료_새홈번호]
+    거래완료_새홈번호 = {**숨긴_오방, **거래완료_새홈번호}
+    dang_complete_set |= 숨긴_당근
 
     # [2026-11-03 신규 — 사용자 결정] 삭제 매물: 프로중개인에서 의뢰·매물이 삭제된 지 설정 기간 안인 것을 오방·당근에서도 삭제한다
     # (거래완료 비공개와 같은 기간 방식 — 자동업데이트가 매일 돌아서 전체를 훑지 않는다). 후보 선정 기준(삭제 허용 조건 ①)은
