@@ -929,10 +929,12 @@ def run_platform_workers(obangData, target_mode, user_settings, progress_callbac
             obang_worker = ObangAutomationWorker(
                 driver, obangData, target_mode,
                 progress_callback=lambda c, t, txt, mode='determinate': progress_callback('obang', c, t, txt, mode),
-                unattended=unattended
+                unattended=unattended,
+                공개표시_실제반영=bool(user_settings.get('obang_open_sync_apply', False))
             )
             c_count, r_ok, u_ok, e_ok, s_ok, err_ok, nf_ok, d_ok = obang_worker.run()
             counts['조치필요목록'].extend(obang_worker.조치필요_목록)
+            counts['오방_공개표시_점검'] = obang_worker.공개표시_점검결과   # 안 돈 실행(수동·업데이트만 모드)은 None
             # d_ok(삭제 성공)도 e_ok(비공개)와 같은 "거래종료 처리"라 end에 합친다.
             counts['complete'] += c_count; counts['restart'] += r_ok; counts['update'] += u_ok; counts['end'] += e_ok + d_ok; counts['skip'] += s_ok; counts['error'] += err_ok
             # [처리결과 가시화] "총 N건" 자체를 요약 맨 앞에 적어, 뒤에 나열된 숫자를 더했을 때
@@ -1324,6 +1326,9 @@ def load_unattended_settings():
         # [2026-12-04 신규] 오산인 카페 글 삭제 — 오방·당근과 달리 값이 없으면 "켜짐"이다(끄려면 'N'). 로그인 세션이 없으면 아무것도 지우지 않고
         # 보류로 끝나서 켜져 있어도 안전하고, 별도 설정 카드(PHP)를 만들지 않고도 바로 반영되게 하려는 선택이다.
         'cafe': rows.get('cafe') != 'N',
+        # [2026-12-31 신규] 오방 공개표시 점검(ObangAutomationWorker.공개표시_점검_및_보정)이 DB를 실제로 고칠지 — 값이 없으면 "꺼짐"(바꿀 목록만 로그에 남기는
+        # 시험 상태)이다. 처음 며칠은 사람이 직접 확인한 값과 맞는지 본 뒤 'Y'로 켠다. 필수 항목이 아니라 없다고 기존 무인 실행이 멈추지 않는다.
+        'obang_open_sync_apply': rows.get('obang_open_flag_sync_apply') == 'Y',
         'before_day': int(rows['before_day']),
         'mode': rows['run_mode'],
     }
@@ -1357,7 +1362,7 @@ def run_unattended(log_path, 시험_새홈번호_목록=None):
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(line + "\n")
 
-    def write_run_log(result, message):
+    def write_run_log(result, message, 로그항목=None):
         # cafe24 환경설정 카드("최근 실행 결과")가 이 값을 보여준다 — 로그 파일은 나스에만
         # 있어 사람이 SSH로 들어가야 보이는데, 그게 안 되니 "결과를 어디서 확인하냐"는 질문이
         # 실제로 나왔다(2026-08-31). pr_config(설정값 전용)에 넣었다가, 이건 "설정"이 아니라
@@ -1371,7 +1376,7 @@ def run_unattended(log_path, 시험_새홈번호_목록=None):
             cursor.execute(
                 """INSERT INTO pr_log (log_target, log_item, log_value, admin_id, log_wdate, log_wtime)
                    VALUES ('system', %s, %s, '', %s, %s)""",
-                (결과_로그항목, f"[{result}] {message}", now.date().isoformat(), now.strftime('%H:%M:%S'))
+                (로그항목 or 결과_로그항목, f"[{result}] {message}", now.date().isoformat(), now.strftime('%H:%M:%S'))
             )
             conn.commit()
             cursor.close(); conn.close()
@@ -1426,6 +1431,12 @@ def run_unattended(log_path, 시험_새홈번호_목록=None):
         summary = f"[모드: {counts.get('작업모드', '?')}] 🟠오방 — {counts.get('오방_요약')} | 🥕당근 — {counts.get('당근_요약')} | 🟦오부사 — {counts.get('오부사_요약')} | 📝오산인카페 — {counts.get('오산인카페_요약')}"
         log(f"✅ 무인 업데이트 사이클 완료 — {summary}")
         write_run_log('success', summary)
+        # [2026-12-31 신규] 오방 공개표시 점검 결과는 환경설정 카드가 읽는 'auto_update' 행(한 줄 요약)에 섞지 않고 목록이 긴 상세를 별도 항목으로 남긴다.
+        # 시험 실행 항목('auto_update_test')과 같은 방식으로 log_item만 다르게 둬서 새 표 없이 구분한다.
+        오방_공개표시_점검 = counts.get('오방_공개표시_점검')
+        if 오방_공개표시_점검 and not 시험_실행:
+            log(f"🟠 오방 공개표시 점검 — {오방_공개표시_점검['요약']}")
+            write_run_log('info', 오방_공개표시_점검['상세'], 로그항목='auto_update_obang_open_sync')
 
         if 시험_실행:
             # 거래완료 처리 기준일을 올리거나 담당자에게 알림을 보내면 운영 상태가 바뀐다 — 지정 매물만 돌린 시험 결과로 그렇게 하지 않는다.

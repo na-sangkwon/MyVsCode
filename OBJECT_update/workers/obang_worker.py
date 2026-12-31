@@ -62,11 +62,15 @@ class ObangAutomationWorker:
         '통건물': [19, ['상업용건물','상가주택','다가구주택','다세대주택','오피스텔','단독주택','도시형생활주택','주상복합건물','지식산업센터']],
     }
 
-    def __init__(self, driver, data, mode, progress_callback=None, unattended=False):
+    def __init__(self, driver, data, mode, progress_callback=None, unattended=False, 공개표시_실제반영=False):
         self.driver = driver
         self.data = data
         self.mode = mode
         self.progress_callback = progress_callback
+        # [2026-12-31 신규] 오방 공개표시 점검(공개표시_점검_및_보정)이 DB를 실제로 고칠지 여부. False면 "바꿀 목록"만 로그로 남기는 시험 상태다 —
+        # 처음 며칠은 사람이 직접 확인한 값과 맞는지 본 뒤에 켜려고 기본값을 꺼짐으로 둔다(켜는 곳: pr_config auto_update 그룹의
+        # 'obang_open_flag_sync_apply'='Y', auto.py::load_unattended_settings).
+        self.공개표시_실제반영 = 공개표시_실제반영
         # 나스 무인 실행 등 사람이 화면 앞에 없는 경우 True — pyautogui 알림창은 사람 클릭을
         # 기다리며 무한정 멈추므로, 이때는 알림창 대신 progress_callback 로그로 대체한다.
         self.unattended = unattended
@@ -91,6 +95,15 @@ class ObangAutomationWorker:
         # [2026-11-08] 사람이 직접 고쳐야 하는 매물(사유·조치 문구 포함) — auto.py가 실행 뒤 담당자 알림으로 보낸다.
         # 구분 '거래완료삭제'는 비공개·삭제가 안 된 건이라 있으면 auto.py가 처리 기준일을 올리지 않고 다음 실행에서 다시 잡는다.
         self.조치필요_목록 = []
+        # [2026-12-31 신규] 거래완료 비공개 단계(모든페이지_비공개처리)가 "공개 매물만" 목록을 끝까지 훑는 김에 모은 오방 공개 매물 번호 전체.
+        # 공개표시_점검_및_보정()이 이 집합을 "오방이 지금 실제로 공개 중인 매물"의 기준으로 쓴다 — 목록을 따로 한 번 더 넘기지 않으려는 선택.
+        # 수집완료는 마지막 쪽까지 정상으로 훑은 경우에만 True이고, 표시건수는 훑기 전에 화면이 알려준 "검색 매물 수"다(둘이 맞는지로 누락을 가린다).
+        self.공개목록_오방코드_집합 = set()
+        self.공개목록_표시건수 = None
+        self.공개목록_수집완료 = False
+        self.이번실행_비공개전환_오방코드 = set()
+        # 공개표시_점검_및_보정()의 결과 — {'요약': 한 줄, '상세': 목록 포함 전문, '반영': 실제 반영 여부}. auto.py가 실행 뒤 pr_log에 남긴다.
+        self.공개표시_점검결과 = None
 
     def _조치필요_추가(self, 구분, 오방코드, 사유, 조치):
         if any(x['구분'] == 구분 and x['외부번호'] == str(오방코드) for x in self.조치필요_목록):
@@ -165,6 +178,9 @@ class ObangAutomationWorker:
 
     def 현재페이지_비공개처리(self, DB완료_set, timeout=6):
         현재페이지_매물번호들_arr = self.현재페이지_매물번호수집()
+        # 비공개로 바꾸기 전에 모은다 — 이 쪽에서 방금 숨긴 매물도 "이 목록을 읽을 때는 공개였던 것"이라 집합에 들어가고,
+        # 숨긴 것은 점검 단계에서 이번실행_비공개전환_오방코드로 빼서 비공개로 센다.
+        self.공개목록_오방코드_집합.update(현재페이지_매물번호들_arr)
         비공개할매물번호들_arr = [pid for pid in 현재페이지_매물번호들_arr if pid in DB완료_set]
         # if not 비공개할매물번호들_arr: return {"성공": [], "이미비공개": [], "실패": []}
         return self.선택목록_비공개처리(비공개할매물번호들_arr, timeout=timeout)
@@ -219,6 +235,13 @@ class ObangAutomationWorker:
         총성공, 총스킵, 총실패 = [], [], []
         페이지 = 1
 
+        # 점검용 기준값 — 비공개로 바꾸기 시작하기 전(=첫 쪽이 떠 있는 지금)의 "검색 매물 수 : N건"을 읽어 둔다. 끝까지 훑은 뒤 모은 번호 수가
+        # 이 값과 다르면 중간에 누락이 있었다는 뜻이라 공개표시_점검_및_보정()이 DB를 건드리지 않는다.
+        self.공개목록_오방코드_집합 = set()
+        self.공개목록_수집완료 = False
+        표시건수_문구 = re.search(r'검색 매물 수\s*:\s*([\d,]+)\s*건', self.driver.find_element(By.TAG_NAME, 'body').text)
+        self.공개목록_표시건수 = int(표시건수_문구.group(1).replace(',', '')) if 표시건수_문구 else None
+
         self._페이지_링크_클릭('마지막', timeout=timeout)  # 한 페이지뿐이면 링크가 없어 그대로 현재(유일한) 페이지를 처리한다
 
         while True:
@@ -239,6 +262,9 @@ class ObangAutomationWorker:
         # (process_closures()가 #only_public='public'로 걸어둔다), DB완료_set에 있는 매물이
         # 이미 비공개 처리돼 있거나 어떤 이유로든 목록에 전혀 안 잡히면 성공/스킵/실패 어디에도
         # 안 남고 조용히 사라졌다 — 페이지를 다 훑고도 못 찾은 나머지를 명시적으로 집계한다.
+        # 위 반복이 예외 없이 끝까지 돈 경우만 완료로 본다 — 최대페이지로 일부러 끊은 실행은 목록이 일부뿐이라 완료가 아니다.
+        self.공개목록_수집완료 = 최대페이지 is None
+        self.이번실행_비공개전환_오방코드 = set(총성공)
         전체_처리된_집합 = set(총성공) | set(총스킵) | set(총실패)
         총미등록 = sorted(DB완료_set - 전체_처리된_집합)
         return {"성공": 총성공, "이미비공개": 총스킵, "실패": 총실패, "미등록": 총미등록}
@@ -724,6 +750,72 @@ class ObangAutomationWorker:
             새홈번호 = 새홈번호_연결.get(str(오방코드))
             if 새홈번호: self.데이터베이스_공개상태_동기화(새홈번호, 공개여부=False)
 
+    def 공개표시_점검_및_보정(self):
+        """
+        [2026-12-31 신규] 프로중개인의 오방 공개 표시(pr_object.obang_open_yn)를 오방 관리화면의 실제 공개 상태에 맞춘다.
+        왜 필요한가: 이 표시는 process_updates()가 그 매물을 직접 열어 볼 때만 맞춰져서, 갱신 대상(의뢰확인일이 최근이거나 관심 매물)에서
+        빠진 매물은 오방에서 비공개가 돼도 프로중개인에는 계속 "공개"로 남는다(2026-12-31 실측: 오방 비공개인데 표시는 Y인 매물이 직접 쓴 제목
+        기준으로만 22건, 반대로 오방은 공개인데 표시가 N인 매물 29건 — 오방 화면과 DB 대조로 확인, 비공개로 바뀐 주체는 확인하지 못함).
+        기준: process_closures()가 이미 훑은 "공개 매물만" 목록의 번호 전체(self.공개목록_오방코드_집합). 목록을 따로 또 넘기지 않아 오방 접속이
+        늘지 않는다. 그 목록에 없는 번호는 "공개가 아님"이고(비공개이거나 오방에 없음), 이를 DB의 오방번호와 맞대어 표시를 고친다.
+        고치는 것은 표시(obang_open_yn)뿐이다 — 오방 사이트를 다시 공개/비공개로 바꾸지 않고, 오방번호도 지우지 않는다. 의뢰확인이 안 된 매물을
+        자동으로 공개하면 거래가 끝난 매물이 노출될 수 있어서, "중개요청인데 오방에서 공개가 아닌 매물"은 목록만 남겨 사람이 보게 한다.
+        안전장치: 공개 목록을 끝까지 읽지 못했거나(수집완료 아님), 읽은 번호 수가 화면의 "검색 매물 수"와 다르거나, 공개 건수가 DB의 "공개(Y)"
+        표시 건수의 절반에도 못 미치면 오방 화면이 평소와 다른 상태라고 보고 DB를 건드리지 않는다(통째로 N으로 덮어쓰는 사고 방지).
+        검토했다가 버린 방법: 방치 후보마다 오방에서 다시 검색해 "비공개+직접 쓴 제목/기본제목/오방에 없음"으로 나누는 안 — 공개 필터를 풀고 다시
+        검색하는 화면 조작이 새벽 실행에서 검증되지 않아(건당 수 초씩 수백 건) 이번에는 뺐다. 이 구분은 첫 실행 결과로 목록을 확인한 뒤 따로 붙인다.
+        """
+        결과 = self.공개표시_점검결과 = {'요약': '', '상세': '', '반영': False}
+
+        def 건너뜀(사유):
+            결과['요약'] = f"건너뜀 — {사유}"
+            결과['상세'] = 결과['요약']
+            self._경고_또는_로그(f"[오방 공개표시 점검] {결과['요약']} (DB는 바꾸지 않았습니다)")
+
+        if not self.공개목록_수집완료:
+            return 건너뜀("오방 공개 매물 목록을 끝까지 읽지 못했습니다")
+        if self.공개목록_표시건수 is None:
+            return 건너뜀("화면의 '검색 매물 수'를 읽지 못해 목록이 빠짐없이 읽혔는지 확인할 수 없습니다")
+        if len(self.공개목록_오방코드_집합) != self.공개목록_표시건수:
+            return 건너뜀(f"읽은 번호 {len(self.공개목록_오방코드_집합)}건이 화면의 검색 매물 수 {self.공개목록_표시건수}건과 다릅니다(읽는 중 목록이 바뀌었거나 누락)")
+
+        # 방금 이 실행이 비공개로 바꾼 매물은 읽을 당시엔 공개였지만 지금은 아니다.
+        실제_공개 = self.공개목록_오방코드_집합 - self.이번실행_비공개전환_오방코드
+
+        conn = pymysql.connect(host='obangkr.cafe24.com', user='obangkr', password='Ddhqkd!1', database='obangkr', charset='utf8')
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT object_code_new, object_code_obang, object_status, obang_open_yn FROM pr_object "
+                        "WHERE object_del='N' AND object_code_obang<>''")
+            행들 = [(str(a), str(b).strip(), str(c), str(d)) for a, b, c, d in cur.fetchall()]
+
+            DB_공개표시_건수 = sum(1 for _, _, _, 표시 in 행들 if 표시 == 'Y')
+            if len(실제_공개) < DB_공개표시_건수 * 0.5:
+                return 건너뜀(f"오방 공개 {len(실제_공개)}건이 프로중개인 공개 표시 {DB_공개표시_건수}건의 절반에도 못 미칩니다(오방 화면 이상 의심)")
+
+            공개로_표시_고칠것 = [(n, o, s) for n, o, s, 표시 in 행들 if 표시 != 'Y' and o in 실제_공개]
+            비공개로_표시_고칠것 = [(n, o, s) for n, o, s, 표시 in 행들 if 표시 == 'Y' and o not in 실제_공개]
+            방치후보 = [(n, o) for n, o, s, 표시 in 행들 if s == '중개요청' and o not in 실제_공개]
+
+            if self.공개표시_실제반영 and (공개로_표시_고칠것 or 비공개로_표시_고칠것):
+                cur.executemany("UPDATE pr_object SET obang_open_yn='Y' WHERE object_code_new=%s AND object_del='N'", [(n,) for n, _, _ in 공개로_표시_고칠것])
+                cur.executemany("UPDATE pr_object SET obang_open_yn='N' WHERE object_code_new=%s AND object_del='N'", [(n,) for n, _, _ in 비공개로_표시_고칠것])
+                conn.commit()
+                결과['반영'] = True
+        finally:
+            conn.close()
+
+        머리말 = "실제 반영" if 결과['반영'] else "시험(DB 변경 없음)"
+        결과['요약'] = (f"{머리말} — 오방 공개 {len(실제_공개)}건 · 표시 보정 대상: 공개로 {len(공개로_표시_고칠것)}건, 비공개로 {len(비공개로_표시_고칠것)}건 · "
+                      f"중개요청인데 오방 공개 아님 {len(방치후보)}건")
+        최대표시 = 300
+        목록문구 = lambda 이름, 항목들, 형식: f"\n{이름}({len(항목들)}건): " + (", ".join(형식(x) for x in 항목들[:최대표시]) + (f" …외 {len(항목들) - 최대표시}건" if len(항목들) > 최대표시 else "")) if 항목들 else ""
+        결과['상세'] = (결과['요약']
+                      + 목록문구("공개로 고칠 표시[새홈번호/오방번호/상태]", 공개로_표시_고칠것, lambda x: f"{x[0]}/{x[1]}/{x[2]}")
+                      + 목록문구("비공개로 고칠 표시[새홈번호/오방번호/상태]", 비공개로_표시_고칠것, lambda x: f"{x[0]}/{x[1]}/{x[2]}")
+                      + 목록문구("중개요청인데 오방 공개 아님[새홈번호/오방번호] — 비공개이거나 오방에 없음, 오방 화면에서 확인 필요", 방치후보, lambda x: f"{x[0]}/{x[1]}"))
+        self._경고_또는_로그(f"[오방 공개표시 점검] {결과['요약']}")
+
     def _오방_검색(self, 오방코드, timeout=5):
         """ 매물번호로 검색해 그 번호의 행이 목록 첫 줄에 나타나면 True, 끝까지 안 나타나면(없음) False. """
         창 = self.driver.find_element(By.CSS_SELECTOR, "#search_id")
@@ -955,6 +1047,14 @@ class ObangAutomationWorker:
         if self.mode in ['all', 'close_only']:
             self.process_deletions()   # 삭제 매물은 비공개 필터를 거는 process_closures 앞에서 처리한다
             self.process_closures()
+            # 무인 실행에서만 돈다 — 점검 결과를 알리는 방법이 로그뿐이고(수동 모드의 알림창은 사람 클릭을 기다린다), 점검이 실패해도
+            # 위 업데이트·거래완료 결과를 잃지 않도록 따로 감싼다.
+            if self.unattended:
+                try:
+                    self.공개표시_점검_및_보정()
+                except Exception as e:
+                    self.공개표시_점검결과 = {'요약': f"실패 — {e}", '상세': f"실패 — {traceback.format_exc()}", '반영': False}
+                    self._경고_또는_로그(f"[오방 공개표시 점검] 실패 — {e} (다른 처리 결과에는 영향 없음)")
 
         # [처리결과 무결성 검증] 이번에 실제로 순회한 매물 수와, 성공/비공개/건너뜀/실패/미등록으로
         # 집계된 합계는 항상 정확히 같아야 한다(사용자 지침: "각 사이트마다 카운트된 것들의 합은
